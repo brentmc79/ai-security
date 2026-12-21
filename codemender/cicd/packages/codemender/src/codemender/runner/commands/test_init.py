@@ -49,8 +49,10 @@ _PKG_DIR = str(Path(__file__).resolve().parents[3])
 if _PKG_DIR not in sys.path:
   sys.path.insert(0, _PKG_DIR)
 
-from codemender.cm import CmAdapter
-from codemender.runner import exit_codes
+from codemender.cm import CmAdapter, CmResult, TokenUsage
+from codemender.runner import DispatchResult, config as runner_config, exit_codes
+from codemender.runner.commands import init as init_cmd
+from codemender.runner.events import EventEmitter
 
 # The repo's pre-existing fake cm. It rejects `--version`.
 _FAKE_CM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cm")
@@ -798,6 +800,279 @@ class TestInitConfigValidate(unittest.TestCase):
       code = self.validate(a_file)
 
     self.assertEqual(code, exit_codes.USAGE)
+
+
+class TestInitRunWithResult(InitTestBase):
+  """`init.run_with_result` source classification and zero raw cm output leakage."""
+
+  def _scripted_adapter(self, responses):
+    class _ScriptedInitCm(CmAdapter):
+
+      def __init__(self, resps):
+        super().__init__("/fake/bin/cm")
+        self._version = "0.9.0"
+        self._resps = dict(resps)
+
+      def run(self, args, cwd=None, env=None, timeout_sec=None):
+        key = tuple(args)
+        action = self._resps[key]
+        return action(cwd) if callable(action) else action
+
+    return _ScriptedInitCm(responses)
+
+  def _run(self, cfg, adapter, emitter=None):
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch.dict(
+            os.environ,
+            {"HOME": self.home, "PATH": self.empty_path},
+            clear=False,
+        ),
+        contextlib.redirect_stdout(stdout_buf),
+    ):
+      res = init_cmd.run_with_result(cfg, adapter, emitter=emitter)
+    return res, stdout_buf.getvalue()
+
+  def _ok_init_action(self, _cwd):
+    os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+    with open(self.config_path, "w", encoding="utf-8") as handle:
+      handle.write("stock_default: true\n")
+    return CmResult(("/fake/bin/cm", "init"), 0, "", "", TokenUsage())
+
+  def _ok_verify_result(self):
+    return CmResult(
+        ("/fake/bin/cm", "init", "--verify"),
+        0,
+        "  Results: 4 passed, 4 warnings\n",
+        "",
+        TokenUsage(),
+    )
+
+  def _assert_classified_error(
+      self, res, expected_code, expected_prefix, *forbidden
+  ):
+    self.assertIsInstance(res, DispatchResult)
+    self.assertEqual(res.exit_code, expected_code)
+    self.assertIsNotNone(res.error)
+    self.assertTrue(res.error.startswith(expected_prefix), res.error)
+    self.assertNotIn("\n", res.error)
+    self.assertNotIn("\r", res.error)
+    for token in forbidden:
+      self.assertNotIn(token, res.error)
+
+  def test_success_returns_ok_with_none_error(self):
+    adapter = self._scripted_adapter({
+        ("init",): self._ok_init_action,
+        ("init", "--verify"): self._ok_verify_result(),
+    })
+    res, stdout = self._run(
+        init_cmd.InitConfig(repo=Path(self.repo).resolve()), adapter
+    )
+    self.assertEqual(res, DispatchResult(exit_codes.OK, None))
+    self.assertEqual(stdout, "")
+
+  def test_bad_repo_returns_usage_runner_error_and_empty_stdout(self):
+    adapter = self._scripted_adapter({})
+    stream = io.StringIO()
+    with self.assertLogs("codemender.runner.commands.init", level="ERROR"):
+      res, stdout = self._run(
+          init_cmd.InitConfig(repo=Path(self.tmp) / "missing"),
+          adapter,
+          emitter=EventEmitter(stream=stream),
+      )
+    self._assert_classified_error(res, exit_codes.USAGE, "runner:")
+    self.assertEqual(stdout, "")
+    self.assertEqual(stream.getvalue(), "")
+
+  def test_cm_init_timeout_spawn_nonzero_and_missing_config(self):
+    cases = [
+        (
+            "timed_out_flag",
+            CmResult(
+                ("/fake/bin/cm", "init"),
+                None,
+                "RAW_INIT_OUT",
+                "RAW_INIT_ERR",
+                TokenUsage(),
+                error="timed out after 60.0 s",
+                timed_out=True,
+            ),
+            "timeout:",
+        ),
+        (
+            "legacy_timeout_str",
+            CmResult(
+                ("/fake/bin/cm", "init"),
+                None,
+                "RAW_INIT_OUT",
+                "RAW_INIT_ERR",
+                TokenUsage(),
+                error="timed out after 60.0 s",
+                timed_out=False,
+            ),
+            "timeout:",
+        ),
+        (
+            "spawn_error",
+            CmResult(
+                ("/fake/bin/cm", "init"),
+                None,
+                "RAW_INIT_OUT",
+                "RAW_INIT_ERR",
+                TokenUsage(),
+                error="could not run: Permission denied",
+            ),
+            "cm:",
+        ),
+        (
+            "nonzero_exit",
+            CmResult(
+                ("/fake/bin/cm", "init"),
+                1,
+                "RAW_INIT_OUT",
+                "RAW_INIT_ERR\nsecond line",
+                TokenUsage(),
+            ),
+            "cm:",
+        ),
+        (
+            "exit_zero_no_config",
+            CmResult(
+                ("/fake/bin/cm", "init"),
+                0,
+                "RAW_INIT_OUT",
+                "RAW_INIT_ERR",
+                TokenUsage(),
+            ),
+            "cm:",
+        ),
+    ]
+    cfg = init_cmd.InitConfig(repo=Path(self.repo).resolve())
+    for label, cm_res, prefix in cases:
+      with self.subTest(case=label), self.assertLogs(
+          "codemender.runner.commands.init", level="ERROR"
+      ):
+        if os.path.exists(self.config_path):
+          os.remove(self.config_path)
+        adapter = self._scripted_adapter({("init",): cm_res})
+        res, _ = self._run(cfg, adapter)
+        self._assert_classified_error(
+            res,
+            exit_codes.FAILED,
+            prefix,
+            "RAW_INIT_OUT",
+            "RAW_INIT_ERR",
+            "Permission denied",
+        )
+
+  def test_write_and_verify_config_failures_return_runner_error(self):
+    cfg = init_cmd.InitConfig(repo=Path(self.repo).resolve())
+    adapter = self._scripted_adapter({("init",): self._ok_init_action})
+
+    with (
+        mock.patch.object(
+            runner_config,
+            "write_codemender_config",
+            side_effect=RuntimeError("disk exploded"),
+        ),
+        self.assertLogs("codemender.runner.commands.init", level="ERROR"),
+    ):
+      res, _ = self._run(cfg, adapter)
+    self._assert_classified_error(
+        res, exit_codes.FAILED, "runner:", "disk exploded"
+    )
+
+    # Writer returns silently without updating the file -> read-back fails.
+    with (
+        mock.patch.object(
+            runner_config, "write_codemender_config", return_value=None
+        ),
+        self.assertLogs("codemender.runner.commands.init", level="ERROR"),
+    ):
+      res_rb, _ = self._run(cfg, adapter)
+    self._assert_classified_error(res_rb, exit_codes.FAILED, "runner:")
+
+  def test_cm_init_verify_timeout_exec_missing_summary_nonzero_and_failed_checks(
+      self,
+  ):
+    cases = [
+        (
+            "timeout",
+            CmResult(
+                ("/fake/bin/cm", "init", "--verify"),
+                None,
+                "RAW_VER_OUT",
+                "RAW_VER_ERR",
+                TokenUsage(),
+                error="timed out after 60.0 s",
+                timed_out=True,
+            ),
+            "timeout:",
+        ),
+        (
+            "exec_error",
+            CmResult(
+                ("/fake/bin/cm", "init", "--verify"),
+                None,
+                "RAW_VER_OUT",
+                "RAW_VER_ERR",
+                TokenUsage(),
+                error="could not run: Exec format error",
+            ),
+            "cm:",
+        ),
+        (
+            "no_summary_line",
+            CmResult(
+                ("/fake/bin/cm", "init", "--verify"),
+                0,
+                "RAW_VER_OUT without summary\n",
+                "RAW_VER_ERR",
+                TokenUsage(),
+            ),
+            "cm:",
+        ),
+        (
+            "nonzero_exit",
+            CmResult(
+                ("/fake/bin/cm", "init", "--verify"),
+                2,
+                "RAW_VER_OUT\n  Results: 4 passed, 0 warnings\n",
+                "RAW_VER_ERR",
+                TokenUsage(),
+            ),
+            "cm:",
+        ),
+        (
+            "failed_checks_on_exit_zero",
+            CmResult(
+                ("/fake/bin/cm", "init", "--verify"),
+                0,
+                "RAW_VER_OUT\n  Results: 4 passed, 3 warnings, 2 failed\n",
+                "RAW_VER_ERR",
+                TokenUsage(),
+            ),
+            "cm:",
+        ),
+    ]
+    cfg = init_cmd.InitConfig(repo=Path(self.repo).resolve())
+    for label, verify_res, prefix in cases:
+      with self.subTest(case=label), self.assertLogs(
+          "codemender.runner.commands.init", level="ERROR"
+      ):
+        adapter = self._scripted_adapter({
+            ("init",): self._ok_init_action,
+            ("init", "--verify"): verify_res,
+        })
+        res, _ = self._run(cfg, adapter)
+        self._assert_classified_error(
+            res,
+            exit_codes.FAILED,
+            prefix,
+            "RAW_VER_OUT",
+            "RAW_VER_ERR",
+            "Exec format error",
+        )
 
 
 class TestInitImports(unittest.TestCase):

@@ -41,6 +41,9 @@ from pathlib import Path
 from codemender import sarif
 from codemender import timeouts
 from codemender.cm import CmAdapter
+from codemender.cm import classify_cm_result
+from codemender.log_format import format_source_error
+from codemender.runner import DispatchResult
 from codemender.runner import exit_codes
 from codemender.runner.events import EventEmitter
 from codemender.vcs import git
@@ -78,24 +81,26 @@ class FindDiffConfig:
     if self.diff_workers is None:
       self.diff_workers = DEFAULT_DIFF_WORKERS
 
-  def validate(self) -> int:
-    """Validates command-line options and Git pre-flight checks before running `cm`.
-
-    Returns:
-      `exit_codes.OK` when all options and Git pre-flight checks pass,
-      `exit_codes.USAGE` when CLI options are invalid, or `exit_codes.FAILED`
-      when `--repo` is not a Git working tree or `--base` does not resolve to
-      a valid commit.
-    """
+  def _validate_with_result(self) -> DispatchResult:
+    """Validates CLI options and Git pre-flight checks, returning `DispatchResult`."""
     if not self.repo.is_dir():
       logger.error("--repo %s is not a directory.", self.repo)
-      return exit_codes.USAGE
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error("runner", "--repo is not a directory"),
+      )
     if not isinstance(self.base, str) or not self.base:
       logger.error("--base must be a non-empty Git reference.")
-      return exit_codes.USAGE
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error("runner", "--base must be a non-empty Git reference"),
+      )
     if self.out is not None and self.out.exists() and not self.out.is_dir():
       logger.error("--out %s exists and is not a directory.", self.out)
-      return exit_codes.USAGE
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error("runner", "--out exists and is not a directory"),
+      )
     if (
         isinstance(self.diff_workers, bool)
         or not isinstance(self.diff_workers, int)
@@ -107,13 +112,25 @@ class FindDiffConfig:
           MAX_DIFF_WORKERS,
           self.diff_workers,
       )
-      return exit_codes.USAGE
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error(
+              "runner",
+              f"--diff-workers must be an integer between {MIN_DIFF_WORKERS}"
+              f" and {MAX_DIFF_WORKERS}",
+          ),
+      )
 
     # Pre-flight checks: verify target directory is a Git working tree and base
     # reference resolves to an existing commit before spawning `cm`.
     if not git.is_git_repository(self.repo.as_posix()):
       logger.error("--repo %s is not inside a Git working tree.", self.repo)
-      return exit_codes.FAILED
+      return DispatchResult(
+          exit_codes.FAILED,
+          format_source_error(
+              "runner", "--repo is not inside a Git working tree"
+          ),
+      )
 
     if not git.ref_exists(self.repo.as_posix(), self.base):
       logger.error(
@@ -121,9 +138,25 @@ class FindDiffConfig:
           self.base,
           self.repo,
       )
-      return exit_codes.FAILED
+      return DispatchResult(
+          exit_codes.FAILED,
+          format_source_error(
+              "runner", "--base reference does not exist or is invalid"
+          ),
+      )
 
-    return exit_codes.OK
+    return DispatchResult(exit_codes.OK, None)
+
+  def validate(self) -> int:
+    """Validates command-line options and Git pre-flight checks before running `cm`.
+
+    Returns:
+      `exit_codes.OK` when all options and Git pre-flight checks pass,
+      `exit_codes.USAGE` when CLI options are invalid, or `exit_codes.FAILED`
+      when `--repo` is not a Git working tree or `--base` does not resolve to
+      a valid commit.
+    """
+    return self._validate_with_result().exit_code
 
 
 def config_from_args(args: argparse.Namespace) -> FindDiffConfig:
@@ -144,12 +177,12 @@ def config_from_args(args: argparse.Namespace) -> FindDiffConfig:
   )
 
 
-def run(
+def run_with_result(
     cfg: FindDiffConfig,
     adapter: CmAdapter,
     emitter: EventEmitter,
-) -> int:
-  """Executes the differential scan and emits compact SARIF 2.1.0 on stdout.
+) -> DispatchResult:
+  """Executes the differential scan and returns a classified `DispatchResult`.
 
   Args:
     cfg: Validated or unvalidated `FindDiffConfig`.
@@ -157,13 +190,13 @@ def run(
     emitter: Destination stream wrapper for stdout output.
 
   Returns:
-    `exit_codes.OK` (0) on success, `exit_codes.USAGE` (2) on invalid CLI
-    arguments, or `exit_codes.FAILED` (3) on pre-flight, execution, parse, or
-    artifact write failure.
+    `DispatchResult(exit_codes.OK, None)` on success, or a `DispatchResult`
+    with `exit_codes.USAGE`/`exit_codes.FAILED` and a runner-authored,
+    source-prefixed error summary on failure.
   """
-  err = cfg.validate()
-  if err != exit_codes.OK:
-    return err
+  validation = cfg._validate_with_result()  # pylint: disable=protected-access
+  if validation.exit_code != exit_codes.OK:
+    return validation
 
   # Step 1: Differential scan via `cm find --diff`.
   # `--bypass-warning` accepts `cm`'s responsibility warning on the caller's
@@ -193,7 +226,9 @@ def run(
         find_result.error,
         find_result.stderr,
     )
-    return exit_codes.FAILED
+    return DispatchResult(
+        exit_codes.FAILED, classify_cm_result(find_result, "cm find --diff")
+    )
 
   # Step 2: Extract SARIF 2.1.0 report via `cm report --format sarif`.
   # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
@@ -214,7 +249,10 @@ def run(
         sarif_result.error,
         sarif_result.stderr,
     )
-    return exit_codes.FAILED
+    return DispatchResult(
+        exit_codes.FAILED,
+        classify_cm_result(sarif_result, "cm report --format sarif"),
+    )
 
   try:
     sarif_doc = sarif.SarifDocument.from_json(sarif_result.stdout)
@@ -222,13 +260,23 @@ def run(
     logger.error(
         "Could not parse SARIF JSON from 'cm report --format sarif': %s", exc
     )
-    return exit_codes.FAILED
+    return DispatchResult(
+        exit_codes.FAILED,
+        format_source_error(
+            "cm", "'cm report --format sarif' produced invalid JSON"
+        ),
+    )
   except sarif.SarifSchemaError as exc:
     logger.error(
         "Invalid SARIF 2.1.0 structure from 'cm report --format sarif': %s",
         exc,
     )
-    return exit_codes.FAILED
+    return DispatchResult(
+        exit_codes.FAILED,
+        format_source_error(
+            "cm", "'cm report --format sarif' produced invalid SARIF 2.1.0"
+        ),
+    )
 
   # Step 3: Optional `--out` artifact generation (`report.sarif` & `report.md`)
   # performed prior to stdout emission to preserve failure atomicity.
@@ -249,7 +297,10 @@ def run(
           md_result.error,
           md_result.stderr,
       )
-      return exit_codes.FAILED
+      return DispatchResult(
+          exit_codes.FAILED,
+          classify_cm_result(md_result, "cm report --format md"),
+      )
 
     try:
       cfg.out.mkdir(parents=True, exist_ok=True)
@@ -261,7 +312,12 @@ def run(
       logger.error(
           "Could not write report artifacts to --out %s: %s", cfg.out, exc
       )
-      return exit_codes.FAILED
+      return DispatchResult(
+          exit_codes.FAILED,
+          format_source_error(
+              "runner", "failed to write report artifacts to --out"
+          ),
+      )
 
   finding_count = sarif_doc.result_count
   if finding_count == 0:
@@ -278,4 +334,24 @@ def run(
 
   emitter.stream.write(sarif_doc.to_json() + "\n")
   emitter.stream.flush()
-  return exit_codes.OK
+  return DispatchResult(exit_codes.OK, None)
+
+
+def run(
+    cfg: FindDiffConfig,
+    adapter: CmAdapter,
+    emitter: EventEmitter,
+) -> int:
+  """Executes the differential scan and emits compact SARIF 2.1.0 on stdout.
+
+  Args:
+    cfg: Validated or unvalidated `FindDiffConfig`.
+    adapter: Verified `CmAdapter` instance.
+    emitter: Destination stream wrapper for stdout output.
+
+  Returns:
+    `exit_codes.OK` (0) on success, `exit_codes.USAGE` (2) on invalid CLI
+    arguments, or `exit_codes.FAILED` (3) on pre-flight, execution, parse, or
+    artifact write failure.
+  """
+  return run_with_result(cfg, adapter, emitter).exit_code

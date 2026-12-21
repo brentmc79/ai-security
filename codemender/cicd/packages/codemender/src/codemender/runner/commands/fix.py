@@ -63,6 +63,9 @@ from codemender import sarif
 from codemender import timeouts
 from codemender.cm import CmAdapter
 from codemender.cm import Finding
+from codemender.cm import classify_cm_result
+from codemender.log_format import format_source_error
+from codemender.runner import DispatchResult
 from codemender.runner import exit_codes
 from codemender.runner.events import EventEmitter
 from codemender.vcs import git
@@ -106,6 +109,30 @@ class FixConfig:
     if self.out is not None:
       object.__setattr__(self, "out", Path(self.out).expanduser().resolve())
 
+  def _validate_with_result(self) -> DispatchResult:
+    """Checks CLI inputs before running Git or `cm`, returning `DispatchResult`."""
+    if not self.repo.is_dir():
+      logger.error("--repo %s is not a directory.", self.repo)
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error("runner", "--repo is not a directory"),
+      )
+    if self.finding is not None and not (
+        self.finding.is_file() and os.access(self.finding, os.R_OK)
+    ):
+      logger.error("--finding %s is not a readable file.", self.finding)
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error("runner", "--finding is not a readable file"),
+      )
+    if self.out is not None and self.out.exists() and not self.out.is_dir():
+      logger.error("--out %s exists and is not a directory.", self.out)
+      return DispatchResult(
+          exit_codes.USAGE,
+          format_source_error("runner", "--out exists and is not a directory"),
+      )
+    return DispatchResult(exit_codes.OK, None)
+
   def validate(self) -> int:
     """Checks the command-line input before anything is run.
 
@@ -114,18 +141,7 @@ class FixConfig:
       `repo` is not a directory, `finding` is not a readable file, or `out`
       is an existing file.
     """
-    if not self.repo.is_dir():
-      logger.error("--repo %s is not a directory.", self.repo)
-      return exit_codes.USAGE
-    if self.finding is not None and not (
-        self.finding.is_file() and os.access(self.finding, os.R_OK)
-    ):
-      logger.error("--finding %s is not a readable file.", self.finding)
-      return exit_codes.USAGE
-    if self.out is not None and self.out.exists() and not self.out.is_dir():
-      logger.error("--out %s exists and is not a directory.", self.out)
-      return exit_codes.USAGE
-    return exit_codes.OK
+    return self._validate_with_result().exit_code
 
   @property
   def diff_file_name(self) -> str:
@@ -137,6 +153,73 @@ class FixConfig:
 def config_from_args(args: argparse.Namespace) -> FixConfig:
   """Builds a FixConfig from the parsed command line."""
   return FixConfig(finding=args.finding, repo=args.repo, out=args.out)
+
+
+# Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
+def run_with_result(
+    cfg: FixConfig,
+    adapter: CmAdapter,
+    emitter: EventEmitter,
+) -> DispatchResult:
+  """Fixes one finding, writes the patch to stdout, and returns `DispatchResult`.
+
+  Args:
+    cfg: What to fix.
+    adapter: The cm found and checked by `main`.
+    emitter: Holds the real stdout, which receives the patch.
+
+  Returns:
+    `DispatchResult(exit_codes.OK, None)` on success;
+    `DispatchResult(exit_codes.FAILED, None)` ONLY for a genuine clean no-fix
+    (`cm fix` exited 0 and `cm report --format json` confirms the finding exists
+    with status != `FIXED`); and a `DispatchResult` with a runner-authored,
+    source-prefixed error summary for every other usage or execution failure.
+  """
+  validation = cfg._validate_with_result()  # pylint: disable=protected-access
+  if validation.exit_code != exit_codes.OK:
+    return validation
+  finding_text, read_err = _read_finding(cfg)
+  if finding_text is None:
+    return DispatchResult(
+        exit_codes.USAGE,
+        read_err or format_source_error("runner", "invalid finding input"),
+    )
+
+  repo_err = _check_repository(cfg.repo)
+  if repo_err is not None:
+    return DispatchResult(exit_codes.FAILED, repo_err)
+  finding, import_err = _import(cfg, finding_text, adapter)
+  if finding is None:
+    return DispatchResult(
+        exit_codes.FAILED,
+        import_err or format_source_error("cm", "failed to import finding"),
+    )
+  fix_err = _run_fix(cfg.repo, finding.finding_id, adapter)
+  if fix_err is not None:
+    return DispatchResult(exit_codes.FAILED, fix_err)
+  is_fixed, confirm_err = _confirm_fixed(
+      finding.finding_id, adapter, repo=cfg.repo
+  )
+  if not is_fixed:
+    return DispatchResult(exit_codes.FAILED, confirm_err)
+  patch, patch_err = _collect_patch(cfg.repo)
+  if patch is None:
+    return DispatchResult(
+        exit_codes.FAILED,
+        patch_err or format_source_error("runner", "failed to collect patch"),
+    )
+  if cfg.out is not None:
+    write_err = _write_diff_file(cfg, patch)
+    if write_err is not None:
+      return DispatchResult(exit_codes.FAILED, write_err)
+
+  _write_patch(emitter.stream, patch)
+  logger.info(
+      "Fixed finding %s; wrote a %d-byte patch.",
+      finding.finding_id,
+      len(patch),
+  )
+  return DispatchResult(exit_codes.OK, None)
 
 
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
@@ -157,45 +240,19 @@ def run(
     `exit_codes.USAGE` for a bad command line or finding, and
     `exit_codes.FAILED` for anything else.
   """
-  err = cfg.validate()
-  if err != exit_codes.OK:
-    return err
-  finding_text = _read_finding(cfg)
-  if finding_text is None:
-    return exit_codes.USAGE
-
-  if not _check_repository(cfg.repo):
-    return exit_codes.FAILED
-  finding = _import(cfg, finding_text, adapter)
-  if finding is None:
-    return exit_codes.FAILED
-  if not _run_fix(cfg.repo, finding.finding_id, adapter):
-    return exit_codes.FAILED
-  if not _confirm_fixed(finding.finding_id, adapter, repo=cfg.repo):
-    return exit_codes.FAILED
-  patch = _collect_patch(cfg.repo)
-  if patch is None:
-    return exit_codes.FAILED
-  if cfg.out is not None and not _write_diff_file(cfg, patch):
-    return exit_codes.FAILED
-
-  _write_patch(emitter.stream, patch)
-  logger.info(
-      "Fixed finding %s; wrote a %d-byte patch.",
-      finding.finding_id,
-      len(patch),
-  )
-  return exit_codes.OK
+  return run_with_result(cfg, adapter, emitter).exit_code
 
 
-def _read_finding(cfg: FixConfig, command: str = "fix") -> Optional[str]:
+def _read_finding(
+    cfg: FixConfig, command: str = "fix"
+) -> tuple[Optional[str], Optional[str]]:
   """Reads the finding and checks that it is SARIF holding exactly one result.
 
   A file with several results is rejected rather than fixed in part, so one
   run always means one finding and one patch.
 
   Returns:
-    The finding as text, or None with the reason logged.
+    `(text, None)` on success, or `(None, error)` with the detail logged.
   """
   source = "stdin" if cfg.finding is None else str(cfg.finding)
   try:
@@ -207,16 +264,20 @@ def _read_finding(cfg: FixConfig, command: str = "fix") -> Optional[str]:
       text = ""
   except (OSError, UnicodeDecodeError) as exc:
     logger.error("Could not read the finding from %s: %s", source, exc)
-    return None
+    return None, format_source_error("runner", "failed to read finding input")
 
   try:
     doc = sarif.SarifDocument.from_json(text)
   except sarif.SarifJsonError as exc:
     logger.error("The finding from %s is not valid JSON: %s", source, exc)
-    return None
+    return None, format_source_error(
+        "runner", "finding input is not valid JSON"
+    )
   except sarif.SarifSchemaError as exc:
     logger.error("The finding from %s is not a SARIF document: %s", source, exc)
-    return None
+    return None, format_source_error(
+        "runner", "finding input is not a valid SARIF document"
+    )
 
   count = doc.result_count
   if count != 1:
@@ -228,19 +289,30 @@ def _read_finding(cfg: FixConfig, command: str = "fix") -> Optional[str]:
         count,
         command,
     )
-    return None
-  return text
+    return None, format_source_error(
+        "runner",
+        f"finding input holds {count} result(s); {command} requires exactly 1",
+    )
+  return text, None
 
 
-def _check_repository(repo: Path, command: str = "fix") -> bool:
-  """Checks that `repo` is a Git working tree with no uncommitted work."""
+def _check_repository(repo: Path, command: str = "fix") -> Optional[str]:
+  """Checks that `repo` is a Git working tree with no uncommitted work.
+
+  Returns:
+    `None` when clean, or a source-prefixed error summary on failure.
+  """
   if not git.is_git_repository(repo.as_posix()):
     logger.error("--repo %s is not inside a Git working tree.", repo)
-    return False
+    return format_source_error(
+        "runner", "--repo is not inside a Git working tree"
+    )
   uncommitted = git.list_uncommitted_paths(repo.as_posix(), exclude=_CM_OWN_PATHS)
   if uncommitted is None:
     logger.error("Could not check %s for uncommitted work.", repo)
-    return False
+    return format_source_error(
+        "runner", "failed to check repository for uncommitted work"
+    )
   if uncommitted:
     logger.error(
         "--repo %s has uncommitted work. 'cm %s' would discard it, because it"
@@ -250,16 +322,16 @@ def _check_repository(repo: Path, command: str = "fix") -> bool:
         command,
         "\n  ".join(uncommitted),
     )
-    return False
-  return True
+    return format_source_error("runner", "--repo has uncommitted work")
+  return None
 
 
 def _import(
     cfg: FixConfig, finding_text: str, adapter: CmAdapter
-) -> Optional[Finding]:
-  """Imports the finding into `cm` and returns the `Finding` `cm` created."""
+) -> tuple[Optional[Finding], Optional[str]]:
+  """Imports the finding into `cm` and returns `(finding, error)`."""
   if cfg.finding is not None:
-    return adapter.import_finding(
+    return adapter.import_finding_with_error(
         cfg.finding.as_posix(),
         cfg.repo.as_posix(),
         timeout_sec=timeouts.CM_REPORT_TIMEOUT_SEC,
@@ -274,7 +346,9 @@ def _import(
     )
   except OSError as exc:
     logger.error("Could not create a temporary file for the finding: %s", exc)
-    return None
+    return None, format_source_error(
+        "runner", "failed to create temporary finding file"
+    )
   try:
     with os.fdopen(handle, "w", encoding="utf-8") as stream:
       stream.write(finding_text)
@@ -285,21 +359,33 @@ def _import(
           Path(path).parent,
           cfg.repo,
       )
-      return None
-    return adapter.import_finding(
+      return None, format_source_error(
+          "runner",
+          "temporary directory is inside --repo; set TMPDIR outside the"
+          " repository",
+      )
+    return adapter.import_finding_with_error(
         path, cfg.repo.as_posix(), timeout_sec=timeouts.CM_REPORT_TIMEOUT_SEC
     )
   except OSError as exc:
     logger.error("Could not write the finding to %s: %s", path, exc)
-    return None
+    return None, format_source_error(
+        "runner", "failed to write temporary finding file"
+    )
   finally:
     with contextlib.suppress(OSError):
       os.unlink(path)
 
 
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
-def _run_fix(repo: Path, finding_id: str, adapter: CmAdapter) -> bool:
-  """Runs `cm fix` once on `finding_id`. Retrying is left to the caller."""
+def _run_fix(
+    repo: Path, finding_id: str, adapter: CmAdapter
+) -> Optional[str]:
+  """Runs `cm fix` once on `finding_id`. Retrying is left to the caller.
+
+  Returns:
+    `None` when `cm fix` exited 0, or a source-prefixed error summary.
+  """
   logger.info(
       "Running 'cm fix' on finding %s. This usually takes 10 minutes or more;"
       " cm's output is logged when it finishes.",
@@ -321,21 +407,31 @@ def _run_fix(repo: Path, finding_id: str, adapter: CmAdapter) -> bool:
         result.exit_code,
         result.error,
     )
-    return False
-  return True
+    return classify_cm_result(result, "cm fix")
+  return None
 
 
 def _confirm_fixed(
     finding_id: str, adapter: CmAdapter, *, repo: Optional[Path] = None
-) -> bool:
-  """Checks that `cm` marked the finding FIXED."""
-  finding = adapter.get_finding(
+) -> tuple[bool, Optional[str]]:
+  """Checks whether `cm` marked the finding `FIXED`.
+
+  Returns:
+    `(True, None)` when the finding is `FIXED`;
+    `(False, None)` ONLY when `cm` reported the finding exists with a status
+    other than `FIXED` (genuine clean no-fix);
+    `(False, error)` when reading the finding status failed or the finding is
+    missing from `cm`'s database.
+  """
+  finding, err = adapter.get_finding_with_error(
       finding_id,
       timeout_sec=timeouts.CM_REPORT_TIMEOUT_SEC,
       cwd=repo.as_posix() if repo is not None else None,
   )
   if finding is None:
-    return False
+    return False, err or format_source_error(
+        "cm", "failed to read finding status from cm"
+    )
   if not finding.is_fixed:
     logger.error(
         "cm fix finished, but finding %s is %s, not %s. No patch was produced.",
@@ -343,25 +439,29 @@ def _confirm_fixed(
         finding.status or "without a status",
         _FIXED,
     )
-    return False
-  return True
+    return False, None
+  return True, None
 
 
-def _collect_patch(repo: Path) -> Optional[bytes]:
-  """Returns the patch `cm fix` left in the working tree, or None."""
+def _collect_patch(repo: Path) -> tuple[Optional[bytes], Optional[str]]:
+  """Returns `(patch_bytes, None)` or `(None, error)` for the working tree."""
   patch = git.diff_working_tree(repo.as_posix(), exclude=_CM_OWN_PATHS)
   if patch is None:
     logger.error("Could not collect the patch from %s with git.", repo)
-    return None
+    return None, format_source_error(
+        "runner", "failed to collect patch with git diff"
+    )
   if not patch.strip():
     logger.error(
         "cm marked the finding %s, but the working tree has no changes.", _FIXED
     )
-    return None
-  return patch
+    return None, format_source_error(
+        "cm", "cm marked finding FIXED but produced an empty diff"
+    )
+  return patch, None
 
 
-def _write_diff_file(cfg: FixConfig, patch: bytes) -> bool:
+def _write_diff_file(cfg: FixConfig, patch: bytes) -> Optional[str]:
   """Writes the patch to `--out`, before anything goes to stdout."""
   assert cfg.out is not None
   target = cfg.out / cfg.diff_file_name
@@ -370,9 +470,9 @@ def _write_diff_file(cfg: FixConfig, patch: bytes) -> bool:
     target.write_bytes(patch)
   except OSError as exc:
     logger.error("Could not write the patch to %s: %s", target, exc)
-    return False
+    return format_source_error("runner", "failed to write patch file to --out")
   logger.info("Wrote the patch to %s.", target)
-  return True
+  return None
 
 
 def _write_patch(stream: TextIO, patch: bytes) -> None:

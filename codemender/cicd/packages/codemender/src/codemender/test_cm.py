@@ -47,6 +47,7 @@ from codemender.cm import (
     TokenUsage,
     _normalise_version,
     apply_runner_attribution,
+    classify_cm_result,
     detect_cm,
     is_valid_team_id,
     parse_token_usage,
@@ -242,8 +243,78 @@ class TestCmResult(unittest.TestCase):
       return CmResult(("cm",), exit_code, "", "", TokenUsage(), error)
 
     self.assertTrue(result(0).ok)
+    self.assertFalse(result(0).timed_out)
     self.assertFalse(result(1).ok)
     self.assertFalse(result(None, "timed out after 1 s").ok)
+    timed_out_res = CmResult(
+        ("cm",), None, "", "", TokenUsage(), "timed out after 1 s", True
+    )
+    self.assertTrue(timed_out_res.timed_out)
+    self.assertFalse(timed_out_res.ok)
+
+
+class TestClassifyCmResult(unittest.TestCase):
+  """classify_cm_result returns runner-authored single-line source errors."""
+
+  def test_classifies_timed_out_flag(self):
+    res = CmResult(
+        ("cm", "fix"),
+        None,
+        "RAW_STDOUT_SECRET\nline2",
+        "RAW_STDERR_SECRET\n::error::inject",
+        TokenUsage(),
+        error="custom timeout message",
+        timed_out=True,
+    )
+    err = classify_cm_result(res, "cm fix")
+    self.assertEqual(err, "timeout: 'cm fix' timed out")
+    self.assertNotIn("RAW_STDOUT_SECRET", err)
+    self.assertNotIn("RAW_STDERR_SECRET", err)
+    self.assertNotIn("\n", err)
+
+  def test_classifies_legacy_error_prefix_for_backward_compat(self):
+    res = CmResult(
+        ("cm", "fix"),
+        None,
+        "RAW_STDOUT",
+        "RAW_STDERR",
+        TokenUsage(),
+        error="timed out after 3000.0 s",
+        timed_out=False,
+    )
+    err = classify_cm_result(res, "cm fix")
+    self.assertEqual(err, "timeout: 'cm fix' timed out")
+    self.assertNotIn("RAW_STDOUT", err)
+    self.assertNotIn("RAW_STDERR", err)
+
+  def test_classifies_spawn_error_as_cm_without_raw_streams(self):
+    res = CmResult(
+        ("cm", "fix"),
+        None,
+        "RAW_STDOUT",
+        "RAW_STDERR",
+        TokenUsage(),
+        error="could not run: Permission denied",
+    )
+    err = classify_cm_result(res, "cm fix")
+    self.assertEqual(err, "cm: 'cm fix' failed to start")
+    self.assertNotIn("Permission denied", err)
+    self.assertNotIn("RAW_STDOUT", err)
+    self.assertNotIn("RAW_STDERR", err)
+
+  def test_classifies_nonzero_exit_as_cm_without_raw_streams(self):
+    res = CmResult(
+        ("cm", "find"),
+        7,
+        "RAW_FIND_STDOUT\nmore",
+        "RAW_FIND_STDERR\n::error::bad",
+        TokenUsage(),
+    )
+    err = classify_cm_result(res, "cm find --diff")
+    self.assertEqual(err, "cm: 'cm find --diff' exited with code 7")
+    self.assertNotIn("RAW_FIND_STDOUT", err)
+    self.assertNotIn("RAW_FIND_STDERR", err)
+    self.assertNotIn("\n", err)
 
 
 class TestCmAdapter(unittest.TestCase):
@@ -288,6 +359,7 @@ class TestCmAdapter(unittest.TestCase):
     self.assertEqual(result.exit_code, 3)
     self.assertEqual(result.stderr.strip(), "boom")
     self.assertIsNone(result.error)
+    self.assertFalse(result.timed_out)
 
   def test_run_stops_a_hung_cm_and_keeps_partial_output(self):
     stub = self._write_stub('#!/bin/sh\necho "started"\nexec sleep 30\n')
@@ -300,6 +372,7 @@ class TestCmAdapter(unittest.TestCase):
     self.assertFalse(result.ok)
     self.assertIsNone(result.exit_code)
     self.assertIn("timed out", result.error)
+    self.assertTrue(result.timed_out)
     self.assertIsInstance(result.stdout, str)
 
   def test_run_reports_a_binary_that_cannot_start(self):
@@ -308,6 +381,7 @@ class TestCmAdapter(unittest.TestCase):
     self.assertFalse(result.ok)
     self.assertIsNone(result.exit_code)
     self.assertIn("could not run", result.error)
+    self.assertFalse(result.timed_out)
 
   def test_run_closes_stdin(self):
     """cm must never read the runner's own input.
@@ -392,7 +466,7 @@ class _ScriptedCm(CmAdapter):
     return self.results.pop(0)
 
 
-def _result(stdout="", exit_code=0, stderr="", error=None):
+def _result(stdout="", exit_code=0, stderr="", error=None, timed_out=False):
   return CmResult(
       args=("/fake/bin/cm",),
       exit_code=exit_code,
@@ -400,6 +474,7 @@ def _result(stdout="", exit_code=0, stderr="", error=None):
       stderr=stderr,
       tokens=TokenUsage(),
       error=error,
+      timed_out=timed_out,
   )
 
 
@@ -528,6 +603,182 @@ class TestGetFinding(unittest.TestCase):
   def test_unknown_id(self):
     with self.assertLogs("codemender.cm", level="ERROR"):
       self.assertIsNone(_ScriptedCm(_listing()).get_finding("zz"))
+
+
+class TestStructuredErrorHelpers(unittest.TestCase):
+  """Thread-safe `*_with_error` helpers classify timeout vs. cm errors cleanly."""
+
+  def test_list_findings_with_error_classifies_all_failures(self):
+    cases = [
+        (
+            "timed_out_flag",
+            _result(
+                exit_code=None,
+                stdout="RAW_PARTIAL",
+                stderr="RAW_ERR",
+                error="timed out after 60.0 s",
+                timed_out=True,
+            ),
+            "timeout:",
+        ),
+        (
+            "legacy_timeout_error_string",
+            _result(
+                exit_code=None,
+                stdout="RAW_PARTIAL",
+                stderr="RAW_ERR",
+                error="timed out after 60.0 s",
+                timed_out=False,
+            ),
+            "timeout:",
+        ),
+        (
+            "spawn_failure",
+            _result(
+                exit_code=None,
+                stdout="RAW_PARTIAL",
+                stderr="RAW_ERR",
+                error="could not run: Permission denied",
+            ),
+            "cm:",
+        ),
+        (
+            "nonzero_exit",
+            _result(
+                exit_code=1,
+                stdout="RAW_PARTIAL",
+                stderr="RAW_ERR: db locked\nline2",
+            ),
+            "cm:",
+        ),
+        (
+            "invalid_json",
+            _result(stdout="RAW_PARTIAL not json\nline2"),
+            "cm:",
+        ),
+        (
+            "non_list_json",
+            _result(stdout='{"RAW_PARTIAL": []}'),
+            "cm:",
+        ),
+    ]
+    for label, cm_res, expected_prefix in cases:
+      with self.subTest(case=label), self.assertLogs(
+          "codemender.cm", level="ERROR"
+      ):
+        adapter = _ScriptedCm(cm_res)
+        findings, err = adapter.list_findings_with_error(cwd="/repo")
+        self.assertIsNone(findings)
+        self.assertIsNotNone(err)
+        self.assertTrue(err.startswith(expected_prefix), err)
+        self.assertNotIn("\n", err)
+        self.assertNotIn("RAW_PARTIAL", err)
+        self.assertNotIn("RAW_ERR", err)
+
+  def test_list_findings_with_error_does_not_mutate_shared_adapter_state(self):
+    adapter = _ScriptedCm(
+        _result(exit_code=1, stderr="transient failure"),
+        _listing(("f1", "OPEN")),
+    )
+    attrs_before = dict(adapter.__dict__)
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      findings_err, err_msg = adapter.list_findings_with_error()
+    self.assertIsNone(findings_err)
+    self.assertTrue(err_msg.startswith("cm:"))
+
+    findings_ok, err_ok = adapter.list_findings_with_error()
+    self.assertIsNone(err_ok)
+    self.assertEqual(findings_ok, {"f1": Finding(finding_id="f1", status="OPEN")})
+    # No error state attributes added to adapter instance.
+    self.assertEqual(set(adapter.__dict__), set(attrs_before))
+
+  def test_import_finding_with_error_distinguishes_timeout_and_cm(self):
+    # Success
+    ok_adapter = _ScriptedCm(
+        _listing(("old", "OPEN")),
+        _result("Successfully imported 1 findings.\n"),
+        _listing(("old", "OPEN"), ("new", "OPEN")),
+    )
+    finding, err = ok_adapter.import_finding_with_error("/tmp/f.sarif", "/repo")
+    self.assertEqual(finding, Finding(finding_id="new", status="OPEN"))
+    self.assertIsNone(err)
+
+    # Pre-list timeout
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      finding, err = _ScriptedCm(
+          _result(exit_code=None, error="timed out after 60.0 s", timed_out=True)
+      ).import_finding_with_error("/tmp/f.sarif", "/repo")
+    self.assertIsNone(finding)
+    self.assertTrue(err.startswith("timeout:"), err)
+
+    # `cm report import` timeout
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      finding, err = _ScriptedCm(
+          _listing(),
+          _result(
+              exit_code=None,
+              stderr="RAW_IMPORT_STDERR",
+              error="timed out after 60.0 s",
+              timed_out=True,
+          ),
+      ).import_finding_with_error("/tmp/f.sarif", "/repo")
+    self.assertIsNone(finding)
+    self.assertTrue(err.startswith("timeout:"), err)
+    self.assertNotIn("RAW_IMPORT_STDERR", err)
+
+    # `cm report import` non-zero exit
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      finding, err = _ScriptedCm(
+          _listing(),
+          _result(exit_code=1, stdout="RAW_IMPORT_OUT", stderr="RAW_IMPORT_ERR"),
+      ).import_finding_with_error("/tmp/f.sarif", "/repo")
+    self.assertIsNone(finding)
+    self.assertTrue(err.startswith("cm:"), err)
+    self.assertNotIn("RAW_IMPORT_OUT", err)
+    self.assertNotIn("RAW_IMPORT_ERR", err)
+
+    # Post-list timeout
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      finding, err = _ScriptedCm(
+          _listing(),
+          _result("ok"),
+          _result(exit_code=None, error="timed out after 60.0 s", timed_out=True),
+      ).import_finding_with_error("/tmp/f.sarif", "/repo")
+    self.assertIsNone(finding)
+    self.assertTrue(err.startswith("timeout:"), err)
+
+    # 0 or 2 new findings
+    for after in ([("old", "OPEN")], [("old", "OPEN"), ("n1", "OPEN"), ("n2", "OPEN")]):
+      with self.subTest(after=after), self.assertLogs(
+          "codemender.cm", level="ERROR"
+      ):
+        finding, err = _ScriptedCm(
+            _listing(("old", "OPEN")), _result("ok"), _listing(*after)
+        ).import_finding_with_error("/tmp/f.sarif", "/repo")
+        self.assertIsNone(finding)
+        self.assertTrue(err.startswith("cm:"), err)
+        self.assertNotIn("\n", err)
+
+  def test_get_finding_with_error_distinguishes_timeout_missing_and_ok(self):
+    finding, err = _ScriptedCm(_listing(("a", "FIXED"))).get_finding_with_error("a")
+    self.assertEqual(finding, Finding(finding_id="a", status="FIXED"))
+    self.assertIsNone(err)
+
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      finding, err = _ScriptedCm(
+          _result(exit_code=None, error="timed out after 60.0 s", timed_out=True)
+      ).get_finding_with_error("a")
+    self.assertIsNone(finding)
+    self.assertTrue(err.startswith("timeout:"), err)
+
+    with self.assertLogs("codemender.cm", level="ERROR"):
+      finding, err = _ScriptedCm(_listing(("other", "OPEN"))).get_finding_with_error(
+          "RAW_MISSING_ID"
+      )
+    self.assertIsNone(finding)
+    self.assertTrue(err.startswith("cm:"), err)
+    self.assertNotIn("RAW_MISSING_ID", err)
+    self.assertNotIn("\n", err)
 
 
 class TestRunnerAttribution(unittest.TestCase):

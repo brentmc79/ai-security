@@ -54,6 +54,7 @@ from codemender.log_format import (
     restore_log_levels,
     snapshot_log_levels,
 )
+from codemender.runner import DispatchResult
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
 from codemender.runner.commands import init
@@ -243,14 +244,14 @@ class TestWorkerCliAndConfig(unittest.TestCase):
       adapter = CmAdapter("/fake/bin/cm")
       adapter._version = "0.9.0"
 
-      def _fake_find(cfg, cm, emitter=None) -> int:
+      def _fake_find(cfg, cm, emitter=None) -> DispatchResult:
         del emitter
         self.assertIs(cm, adapter)
         assert cfg.out is not None
         sarif = '{"version":"2.1.0","runs":[{"results":[{"ruleId":"R1"}]}]}'
         (cfg.out / "report.sarif").write_text(sarif, encoding="utf-8")
         (cfg.out / "report.md").write_text("# Summary\n", encoding="utf-8")
-        return EXIT_OK
+        return DispatchResult(EXIT_OK, None)
 
       stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
       argv = [
@@ -265,7 +266,9 @@ class TestWorkerCliAndConfig(unittest.TestCase):
           mock.patch.object(sys, "stdout", stdout_buf),
           mock.patch.object(sys, "stderr", stderr_buf),
           mock.patch.object(CmAdapter, "locate", return_value=adapter),
-          mock.patch.object(find_diff, "run", side_effect=_fake_find),
+          mock.patch.object(
+              find_diff, "run_with_result", side_effect=_fake_find
+          ),
       ):
         self.assertEqual(main(argv), EXIT_OK)
       self.assertEqual(stdout_buf.getvalue(), "")
@@ -303,14 +306,14 @@ class TestWorkerTaskExecution(unittest.TestCase):
 
     def _fake_init(
         cfg: init.InitConfig, adapter: CmAdapter, emitter=None
-    ) -> int:
+    ) -> DispatchResult:
       self.assertIs(adapter, self.adapter)
       self.assertIsNone(emitter)
       self.assertTrue((cfg.repo / ".git" / "HEAD").is_file())
       logging.getLogger("codemender.runner.commands.init").info(
           "init check [cm_binary] pass: init diagnostics"
       )
-      return EXIT_OK
+      return DispatchResult(EXIT_OK, None)
 
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -324,7 +327,9 @@ class TestWorkerTaskExecution(unittest.TestCase):
         mock.patch.object(
             CmAdapter, "locate", return_value=self.adapter
         ) as mock_locate,
-        mock.patch.object(init, "run", side_effect=_fake_init) as mock_init_run,
+        mock.patch.object(
+            init, "run_with_result", side_effect=_fake_init
+        ) as mock_init_run,
     ):
       worker = Worker(self.cache, work_dir=self.work_dir)
       rc = worker.run_task("init")
@@ -364,7 +369,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
 
     def _fake_find_diff(
         cfg: find_diff.FindDiffConfig, adapter: CmAdapter, emitter=None
-    ) -> int:
+    ) -> DispatchResult:
       self.assertIs(adapter, self.adapter)
       self.assertEqual(cfg.base, "origin/main")
       assert cfg.diff_workers is not None
@@ -397,16 +402,16 @@ class TestWorkerTaskExecution(unittest.TestCase):
       logging.getLogger("codemender.runner.commands.find_diff").debug(
           "find-diff base=%s diff_workers=%d", cfg.base, cfg.diff_workers
       )
-      return EXIT_OK
+      return DispatchResult(EXIT_OK, None)
 
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     with (
         mock.patch.object(sys, "stdout", stdout_buf),
         mock.patch.object(sys, "stderr", stderr_buf),
-        mock.patch.object(init, "run") as mock_init_run,
+        mock.patch.object(init, "run_with_result") as mock_init_run,
         mock.patch.object(
-            find_diff, "run", side_effect=_fake_find_diff
+            find_diff, "run_with_result", side_effect=_fake_find_diff
         ) as mock_find_run,
     ):
       worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
@@ -455,7 +460,9 @@ class TestWorkerTaskExecution(unittest.TestCase):
     # 1. Successful fix task with CRLF binary diff bytes.
     raw_diff = b"diff --git a/a.c b/a.c\r\n--- a/a.c\r\n+++ b/a.c\r\n"
 
-    def _fake_fix(cfg: fix.FixConfig, adapter: CmAdapter, emitter=None) -> int:
+    def _fake_fix(
+        cfg: fix.FixConfig, adapter: CmAdapter, emitter=None
+    ) -> DispatchResult:
       self.assertIs(adapter, self.adapter)
       self.assertIsNotNone(cfg.finding)
       self.assertIsNotNone(cfg.out)
@@ -463,7 +470,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
       self.assertEqual(cfg.finding.name, "finding-001.sarif")
       (cfg.out / f"{cfg.finding.stem}.diff").write_bytes(raw_diff)
       logging.getLogger("codemender.runner.commands.fix").info("fix succeeded")
-      return EXIT_OK
+      return DispatchResult(EXIT_OK, None)
 
     self.cache.put_manifest(
         "fix-001",
@@ -471,8 +478,10 @@ class TestWorkerTaskExecution(unittest.TestCase):
     )
     worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
     with (
-        mock.patch.object(init, "run", return_value=EXIT_OK),
-        mock.patch.object(fix, "run", side_effect=_fake_fix),
+        mock.patch.object(
+            init, "run_with_result", return_value=DispatchResult(EXIT_OK, None)
+        ),
+        mock.patch.object(fix, "run_with_result", side_effect=_fake_fix),
     ):
       self.assertEqual(worker.run_task("fix-001"), EXIT_OK)
     fix_receipt = self.cache.get_receipt("fix-001")
@@ -485,20 +494,22 @@ class TestWorkerTaskExecution(unittest.TestCase):
     # 2. Normal `no_fix` (fix.run returns 3): status="FAILURE", error=None.
     def _fake_nofix(
         cfg: fix.FixConfig, adapter: CmAdapter, emitter=None
-    ) -> int:
+    ) -> DispatchResult:
       del cfg, adapter, emitter
       logging.getLogger("codemender.runner.commands.fix").error(
           "No patch could be synthesized."
       )
-      return EXIT_EXECUTION_FAILURE
+      return DispatchResult(EXIT_EXECUTION_FAILURE, None)
 
     self.cache.put_manifest(
         "fix-002",
         RunManifest(command="fix", task_id="fix-002", finding_key=finding_key),
     )
     with (
-        mock.patch.object(init, "run", return_value=EXIT_OK),
-        mock.patch.object(fix, "run", side_effect=_fake_nofix),
+        mock.patch.object(
+            init, "run_with_result", return_value=DispatchResult(EXIT_OK, None)
+        ),
+        mock.patch.object(fix, "run_with_result", side_effect=_fake_nofix),
     ):
       self.assertEqual(worker.run_task("fix-002"), EXIT_EXECUTION_FAILURE)
     nofix_receipt = self.cache.get_receipt("fix-002")
@@ -512,7 +523,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
     # 3. Verify task dismissing a finding sets finding_count == 0.
     def _fake_verify(
         cfg: verify.VerifyConfig, adapter: CmAdapter, emitter=None
-    ) -> int:
+    ) -> DispatchResult:
       self.assertIs(adapter, self.adapter)
       assert cfg.finding is not None and cfg.out is not None
       dismissed = {
@@ -526,7 +537,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
       (cfg.out / cfg.sarif_file_name).write_text(
           json.dumps(dismissed), encoding="utf-8"
       )
-      return EXIT_OK
+      return DispatchResult(EXIT_OK, None)
 
     self.cache.put_manifest(
         "verify-001",
@@ -535,8 +546,10 @@ class TestWorkerTaskExecution(unittest.TestCase):
         ),
     )
     with (
-        mock.patch.object(init, "run", return_value=EXIT_OK),
-        mock.patch.object(verify, "run", side_effect=_fake_verify),
+        mock.patch.object(
+            init, "run_with_result", return_value=DispatchResult(EXIT_OK, None)
+        ),
+        mock.patch.object(verify, "run_with_result", side_effect=_fake_verify),
     ):
       self.assertEqual(worker.run_task("verify-001"), EXIT_OK)
     verify_receipt = self.cache.get_receipt("verify-001")
@@ -659,14 +672,14 @@ class TestWorkerTaskExecution(unittest.TestCase):
             emitter=None,
             *,
             event: threading.Event = ready_event,
-        ) -> int:
+        ) -> DispatchResult:
           del cfg, adapter, emitter
           logging.getLogger("codemender.runner.commands.init").info(
               "starting slow task"
           )
           event.set()
           time.sleep(30)
-          return EXIT_OK
+          return DispatchResult(EXIT_OK, None)
 
         self.cache.put_manifest(
             task_id, RunManifest(command="init", task_id=task_id)
@@ -683,7 +696,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
           os.kill(os.getpid(), signum)
 
         sender = threading.Thread(target=_trigger_signal, daemon=True)
-        with mock.patch.object(init, "run", side_effect=_slow_init):
+        with mock.patch.object(init, "run_with_result", side_effect=_slow_init):
           sender.start()
           rc = worker.run_task(task_id)
           sender.join(timeout=2.0)
@@ -716,7 +729,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
     explicit_third.setLevel(logging.DEBUG)
     observed: dict[str, object] = {}
 
-    def _fake_init(cfg, adapter, emitter=None) -> int:
+    def _fake_init(cfg, adapter, emitter=None) -> DispatchResult:
       del cfg, adapter, emitter
       observed["task_id"] = get_task_id()
       observed["root_level"] = logging.getLogger().level
@@ -730,10 +743,10 @@ class TestWorkerTaskExecution(unittest.TestCase):
       logging.getLogger("third_party.noisy").info("third-party-info")
       explicit_third.debug("explicit-third-party-debug")
       explicit_third.info("explicit-third-party-info")
-      return EXIT_OK
+      return DispatchResult(EXIT_OK, None)
 
     worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
-    with mock.patch.object(init, "run", side_effect=_fake_init):
+    with mock.patch.object(init, "run_with_result", side_effect=_fake_init):
       rc = worker.run_task(task_id)
 
     self.assertEqual(rc, EXIT_OK)

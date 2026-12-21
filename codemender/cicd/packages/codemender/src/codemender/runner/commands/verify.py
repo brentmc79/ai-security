@@ -62,6 +62,9 @@ from codemender import sarif
 from codemender import timeouts
 from codemender.cm import CmAdapter
 from codemender.cm import Finding
+from codemender.cm import classify_cm_result
+from codemender.log_format import format_source_error
+from codemender.runner import DispatchResult
 from codemender.runner import exit_codes
 from codemender.runner.commands import fix
 from codemender.runner.events import EventEmitter
@@ -105,6 +108,73 @@ def config_from_args(args: argparse.Namespace) -> VerifyConfig:
 
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
+def run_with_result(
+    cfg: VerifyConfig,
+    adapter: CmAdapter,
+    emitter: EventEmitter,
+) -> DispatchResult:
+  """Verifies one finding, emits updated SARIF, and returns `DispatchResult`.
+
+  Args:
+    cfg: What to verify.
+    adapter: The cm found and checked by `main`.
+    emitter: Holds the real stdout, which receives the compact SARIF JSON line.
+
+  Returns:
+    `DispatchResult(exit_codes.OK, None)` on success, or a `DispatchResult`
+    with `exit_codes.USAGE`/`exit_codes.FAILED` and a runner-authored,
+    source-prefixed error summary on failure.
+  """
+  validation = cfg._validate_with_result()  # pylint: disable=protected-access
+  if validation.exit_code != exit_codes.OK:
+    return validation
+  finding_text, read_err = fix._read_finding(cfg, command="verify")  # pylint: disable=protected-access
+  if finding_text is None:
+    return DispatchResult(
+        exit_codes.USAGE,
+        read_err or format_source_error("runner", "invalid finding input"),
+    )
+
+  repo_err = fix._check_repository(cfg.repo, command="verify")  # pylint: disable=protected-access
+  if repo_err is not None:
+    return DispatchResult(exit_codes.FAILED, repo_err)
+  finding, import_err = fix._import(cfg, finding_text, adapter)  # pylint: disable=protected-access
+  if finding is None:
+    return DispatchResult(
+        exit_codes.FAILED,
+        import_err or format_source_error("cm", "failed to import finding"),
+    )
+  verify_err = _run_verify(cfg.repo, finding.finding_id, adapter)
+  if verify_err is not None:
+    return DispatchResult(exit_codes.FAILED, verify_err)
+
+  verified, get_err = adapter.get_finding_with_error(
+      finding.finding_id,
+      timeout_sec=timeouts.CM_REPORT_TIMEOUT_SEC,
+      cwd=cfg.repo.as_posix(),
+  )
+  if verified is None:
+    return DispatchResult(
+        exit_codes.FAILED,
+        get_err
+        or format_source_error("cm", "failed to read verified finding from cm"),
+    )
+
+  sarif_doc = sarif.SarifDocument.from_json(finding_text)
+  _apply_verification_result(sarif_doc, verified)
+
+  if cfg.out is not None:
+    write_err = _write_out_sarif(cfg, sarif_doc)
+    if write_err is not None:
+      return DispatchResult(exit_codes.FAILED, write_err)
+
+  emitter.stream.write(sarif_doc.to_json() + "\n")
+  emitter.stream.flush()
+  return DispatchResult(exit_codes.OK, None)
+
+
+# Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
 def run(
     cfg: VerifyConfig,
     adapter: CmAdapter,
@@ -122,49 +192,26 @@ def run(
     `exit_codes.USAGE` for a bad command line or invalid SARIF finding, and
     `exit_codes.FAILED` for anything else.
   """
-  err = cfg.validate()
-  if err != exit_codes.OK:
-    return err
-  finding_text = fix._read_finding(cfg, command="verify")  # pylint: disable=protected-access
-  if finding_text is None:
-    return exit_codes.USAGE
-
-  if not fix._check_repository(cfg.repo, command="verify"):  # pylint: disable=protected-access
-    return exit_codes.FAILED
-  finding = fix._import(cfg, finding_text, adapter)  # pylint: disable=protected-access
-  if finding is None:
-    return exit_codes.FAILED
-  if not _run_verify(cfg.repo, finding.finding_id, adapter):
-    return exit_codes.FAILED
-
-  verified = adapter.get_finding(
-      finding.finding_id,
-      timeout_sec=timeouts.CM_REPORT_TIMEOUT_SEC,
-      cwd=cfg.repo.as_posix(),
-  )
-  if verified is None:
-    return exit_codes.FAILED
-
-  sarif_doc = sarif.SarifDocument.from_json(finding_text)
-  _apply_verification_result(sarif_doc, verified)
-
-  if cfg.out is not None and not _write_out_sarif(cfg, sarif_doc):
-    return exit_codes.FAILED
-
-  emitter.stream.write(sarif_doc.to_json() + "\n")
-  emitter.stream.flush()
-  return exit_codes.OK
+  return run_with_result(cfg, adapter, emitter).exit_code
 
 
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
-def _run_verify(repo: Path, finding_id: str, adapter: CmAdapter) -> bool:
-  """Runs `cm verify` once on `finding_id`. Retrying is left to the caller."""
+def _run_verify(
+    repo: Path, finding_id: str, adapter: CmAdapter
+) -> Optional[str]:
+  """Runs `cm verify` once on `finding_id`. Retrying is left to the caller.
+
+  Returns:
+    `None` when `cm verify` exited 0 and the working tree was reset cleanly,
+    or a source-prefixed error summary. If both `cm verify` and
+    `git.reset_working_tree` fail, preserves the primary `cm verify` error.
+  """
   logger.info(
       "Running 'cm verify' on finding %s; cm's output is logged when it"
       " finishes.",
       finding_id,
   )
-  verify_ok = False
+  verify_err: Optional[str] = None
   try:
     result = adapter.run(
         ["verify", "-y", "--bypass-warning", finding_id],
@@ -180,13 +227,15 @@ def _run_verify(repo: Path, finding_id: str, adapter: CmAdapter) -> bool:
           result.exit_code,
           result.error,
       )
-    else:
-      verify_ok = True
+      verify_err = classify_cm_result(result, "cm verify")
   finally:
     if not git.reset_working_tree(repo.as_posix(), exclude=fix._CM_OWN_PATHS):
       logger.error("Could not reset the working tree in %s with git.", repo)
-      verify_ok = False
-  return verify_ok
+      if verify_err is None:
+        verify_err = format_source_error(
+            "runner", "failed to reset repository working tree after cm verify"
+        )
+  return verify_err
 
 
 def _apply_verification_result(
@@ -251,7 +300,9 @@ def _update_sarif_status(
         suppressions.append(suppression_entry)
 
 
-def _write_out_sarif(cfg: VerifyConfig, sarif_doc: sarif.SarifDocument) -> bool:
+def _write_out_sarif(
+    cfg: VerifyConfig, sarif_doc: sarif.SarifDocument
+) -> Optional[str]:
   """Writes the new SARIF document to `--out`, before stdout emission."""
   assert cfg.out is not None
   target = cfg.out / cfg.sarif_file_name
@@ -260,6 +311,8 @@ def _write_out_sarif(cfg: VerifyConfig, sarif_doc: sarif.SarifDocument) -> bool:
     target.write_text(sarif_doc.to_json() + "\n", encoding="utf-8")
   except OSError as exc:
     logger.error("Could not write the SARIF report to %s: %s", target, exc)
-    return False
+    return format_source_error(
+        "runner", "failed to write verified SARIF report to --out"
+    )
   logger.info("Wrote the SARIF report to %s.", target)
-  return True
+  return None

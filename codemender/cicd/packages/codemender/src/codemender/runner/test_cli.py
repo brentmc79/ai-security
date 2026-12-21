@@ -376,6 +376,50 @@ class TestImportIsolation(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(result.stdout.strip(), "[]")
 
+  def test_module_execution_emits_no_runpy_warning_with_dispatch_reexports(
+      self,
+  ) -> None:
+    stub = _write_stub_cm(_temp_dir(self))
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-W",
+            "error::RuntimeWarning",
+            "-m",
+            "codemender.runner",
+            "version",
+            "--cm-binary",
+            str(stub),
+        ],
+        cwd=_PKG_DIR,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    self.assertEqual(result.returncode, exit_codes.OK, result.stderr)
+    self.assertNotIn("RuntimeWarning", result.stderr)
+
+  def test_runner_package_exports_dispatch_result_and_dispatch_with_result(
+      self,
+  ) -> None:
+    import codemender.runner as runner_pkg
+
+    self.assertIs(runner_pkg.DispatchResult, cli_main.DispatchResult)
+    self.assertIs(
+        runner_pkg.dispatch_with_result, cli_main.dispatch_with_result
+    )
+    self.assertIs(runner_pkg.dispatch, cli_main.dispatch)
+    with self.assertRaises(AttributeError):
+      _ = getattr(runner_pkg, "nonexistent_runner_attr")
+
 
 class TestEventEmitter(unittest.TestCase):
   """The emitter itself, exercised in-process against a StringIO."""

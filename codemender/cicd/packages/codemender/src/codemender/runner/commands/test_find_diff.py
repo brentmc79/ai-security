@@ -42,6 +42,7 @@ if _PKG_DIR not in sys.path:
   sys.path.insert(0, _PKG_DIR)
 
 from codemender.cm import CmAdapter, CmResult, TokenUsage
+from codemender.runner import DispatchResult
 from codemender.runner import __main__ as cli_main
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
@@ -244,6 +245,24 @@ class FindDiffTestBase(unittest.TestCase):
         capture_output=True,
         timeout=30,
     )
+
+  def execute_find_diff_with_result(
+      self,
+      cfg: find_diff.FindDiffConfig,
+      adapter: CmAdapter,
+      log_level: str = "info",
+  ) -> Tuple[DispatchResult, str, str]:
+    """Runs `find_diff.run_with_result` with stdout/stderr isolation."""
+    stdout_buf = StringIO()
+    stderr_buf = StringIO()
+    emitter = EventEmitter(stream=stdout_buf)
+    with contextlib.redirect_stderr(stderr_buf), contextlib.redirect_stdout(
+        stderr_buf
+    ):
+      cli_main.configure_logging(log_level)
+      res = find_diff.run_with_result(cfg, adapter, emitter)
+    cli_main.configure_logging("info")
+    return res, stdout_buf.getvalue(), stderr_buf.getvalue()
 
   def execute_find_diff(
       self,
@@ -825,6 +844,250 @@ class TestFindDiffFailureAtomicity(FindDiffTestBase):
     self.assertEqual(rc, exit_codes.FAILED)
     self.assertEqual(stdout, "")
     self.assertIn("Could not write report artifacts", stderr)
+
+
+class TestFindDiffRunWithResult(FindDiffTestBase):
+  """`find_diff.run_with_result` source classification and zero raw cm output."""
+
+  def _assert_classified(
+      self, res: DispatchResult, stdout: str, code: int, prefix: str, *forbidden
+  ):
+    self.assertEqual(res.exit_code, code)
+    self.assertEqual(stdout, "")
+    self.assertIsNotNone(res.error)
+    self.assertTrue(res.error.startswith(prefix), res.error)
+    self.assertNotIn("\n", res.error)
+    self.assertNotIn("\r", res.error)
+    for token in forbidden:
+      self.assertNotIn(token, res.error)
+
+  def test_success_returns_ok_and_none_error(self):
+    repo_path = Path(self.repo).resolve()
+    res, stdout, stderr = self.execute_find_diff_with_result(
+        find_diff.FindDiffConfig(repo=repo_path, base="origin/main"),
+        RecordingCmAdapter(),
+    )
+    self.assertEqual(res, DispatchResult(exit_codes.OK, None), stderr)
+    self.assertEqual(len(stdout.splitlines()), 1)
+
+  def test_cli_validation_and_git_preflight_return_runner_errors(self):
+    out_file = Path(self.tmp) / "out_blocker"
+    out_file.write_text("x", encoding="utf-8")
+    non_git = Path(self.tmp) / "plain"
+    non_git.mkdir()
+
+    usage_cases = [
+        ("missing_repo", find_diff.FindDiffConfig(repo=Path(self.tmp) / "no")),
+        ("empty_base", find_diff.FindDiffConfig(repo=Path(self.repo), base="")),
+        (
+            "out_is_file",
+            find_diff.FindDiffConfig(repo=Path(self.repo), out=out_file),
+        ),
+        (
+            "bad_workers",
+            find_diff.FindDiffConfig(repo=Path(self.repo), diff_workers=0),
+        ),
+    ]
+    for label, cfg in usage_cases:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_find_diff_with_result(
+            cfg, RecordingCmAdapter()
+        )
+        self._assert_classified(res, stdout, exit_codes.USAGE, "runner:")
+
+    preflight_cases = [
+        ("non_git", find_diff.FindDiffConfig(repo=non_git, base="HEAD")),
+        (
+            "missing_base",
+            find_diff.FindDiffConfig(
+                repo=Path(self.repo), base="origin/does-not-exist"
+            ),
+        ),
+    ]
+    for label, cfg in preflight_cases:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_find_diff_with_result(
+            cfg, RecordingCmAdapter()
+        )
+        self._assert_classified(res, stdout, exit_codes.FAILED, "runner:")
+
+  def test_cm_find_sarif_and_md_timeouts_and_errors(self):
+    repo_path = Path(self.repo).resolve()
+    find_key = (
+        "find",
+        repo_path.as_posix(),
+        "-y",
+        "--bypass-warning",
+        "--diff=HEAD",
+        "--diff-workers=8",
+        "--fail-on",
+        "NONE",
+    )
+    out_dir = Path(self.tmp) / "artifacts"
+
+    cases = [
+        (
+            "find_timeout",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                find_key: CmResult(
+                    ("/fake/bin/cm", *find_key),
+                    None,
+                    "RAW_FIND_OUT",
+                    "RAW_FIND_ERR",
+                    TokenUsage(),
+                    error="timed out after 1800.0 s",
+                    timed_out=True,
+                )
+            },
+            "timeout:",
+        ),
+        (
+            "find_nonzero",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                find_key: CmResult(
+                    ("/fake/bin/cm", *find_key),
+                    1,
+                    "RAW_FIND_OUT",
+                    "RAW_FIND_ERR\n::error::bad",
+                    TokenUsage(),
+                )
+            },
+            "cm:",
+        ),
+        (
+            "find_spawn_error",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                find_key: CmResult(
+                    ("/fake/bin/cm", *find_key),
+                    None,
+                    "RAW_FIND_OUT",
+                    "RAW_FIND_ERR",
+                    TokenUsage(),
+                    error="could not run: ENOENT",
+                )
+            },
+            "cm:",
+        ),
+        (
+            "sarif_timeout",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                ("report", "--format", "sarif"): CmResult(
+                    ("/fake/bin/cm", "report", "--format", "sarif"),
+                    None,
+                    "RAW_SARIF_OUT",
+                    "RAW_SARIF_ERR",
+                    TokenUsage(),
+                    error="timed out after 60.0 s",
+                    timed_out=True,
+                )
+            },
+            "timeout:",
+        ),
+        (
+            "sarif_nonzero",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                ("report", "--format", "sarif"): CmResult(
+                    ("/fake/bin/cm", "report", "--format", "sarif"),
+                    1,
+                    "RAW_SARIF_OUT",
+                    "RAW_SARIF_ERR",
+                    TokenUsage(),
+                )
+            },
+            "cm:",
+        ),
+        (
+            "sarif_bad_json",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                ("report", "--format", "sarif"): CmResult(
+                    ("/fake/bin/cm", "report", "--format", "sarif"),
+                    0,
+                    "RAW_SARIF_OUT not json",
+                    "RAW_SARIF_ERR",
+                    TokenUsage(),
+                )
+            },
+            "cm:",
+        ),
+        (
+            "sarif_bad_schema",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD"),
+            {
+                ("report", "--format", "sarif"): CmResult(
+                    ("/fake/bin/cm", "report", "--format", "sarif"),
+                    0,
+                    '{"version": "2.1.0", "RAW_SARIF_OUT": 1}',
+                    "RAW_SARIF_ERR",
+                    TokenUsage(),
+                )
+            },
+            "cm:",
+        ),
+        (
+            "md_timeout",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD", out=out_dir),
+            {
+                ("report", "--format", "md"): CmResult(
+                    ("/fake/bin/cm", "report", "--format", "md"),
+                    None,
+                    "RAW_MD_OUT",
+                    "RAW_MD_ERR",
+                    TokenUsage(),
+                    error="timed out after 60.0 s",
+                    timed_out=True,
+                )
+            },
+            "timeout:",
+        ),
+        (
+            "md_nonzero",
+            find_diff.FindDiffConfig(repo=repo_path, base="HEAD", out=out_dir),
+            {
+                ("report", "--format", "md"): CmResult(
+                    ("/fake/bin/cm", "report", "--format", "md"),
+                    1,
+                    "RAW_MD_OUT",
+                    "RAW_MD_ERR",
+                    TokenUsage(),
+                )
+            },
+            "cm:",
+        ),
+    ]
+    for label, cfg, responses, prefix in cases:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_find_diff_with_result(
+            cfg, RecordingCmAdapter(responses=responses)
+        )
+        self._assert_classified(
+            res,
+            stdout,
+            exit_codes.FAILED,
+            prefix,
+            "RAW_FIND_OUT",
+            "RAW_FIND_ERR",
+            "RAW_SARIF_OUT",
+            "RAW_SARIF_ERR",
+            "RAW_MD_OUT",
+            "RAW_MD_ERR",
+            "ENOENT",
+        )
+
+  def test_out_write_oserror_returns_runner_error(self):
+    repo_path = Path(self.repo).resolve()
+    cfg = find_diff.FindDiffConfig(
+        repo=repo_path, base="HEAD", out=Path("/dev/null/invalid")
+    )
+    res, stdout, _ = self.execute_find_diff_with_result(
+        cfg, RecordingCmAdapter()
+    )
+    self._assert_classified(res, stdout, exit_codes.FAILED, "runner:")
 
 
 class TestFindDiffImports(unittest.TestCase):

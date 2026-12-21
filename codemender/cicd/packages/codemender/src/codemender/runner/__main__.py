@@ -40,6 +40,8 @@ from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.log_format import LOG_LEVELS
 from codemender.log_format import apply_log_level
 from codemender.log_format import configure_handler
+from codemender.log_format import format_source_error
+from codemender.runner import DispatchResult
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
@@ -265,6 +267,96 @@ def build_parser() -> argparse.ArgumentParser:
   return parser
 
 
+def dispatch_with_result(
+    command: str,
+    adapter: CmAdapter,
+    *,
+    repo: Path | str = ".",
+    base: str = "HEAD",
+    out: Path | str | None = None,
+    finding: Path | str | None = None,
+    diff_workers: int | None = None,
+    auto_init: bool = True,
+    emitter: EventEmitter | None = None,
+) -> DispatchResult:
+  """Executes a `cm-runner` repository subcommand and returns `DispatchResult`.
+
+  Args:
+    command: Repository subcommand name (`"init"`, `"find-diff"`, `"fix"`, or
+      `"verify"`).
+    adapter: Verified `CmAdapter` instance.
+    repo: Target Git repository directory path.
+    base: Base Git reference for `find-diff` (default: `"HEAD"`).
+    out: Optional directory path for output artifacts.
+    finding: Optional single-finding SARIF path (or `"-"`) for `fix`/`verify`.
+    diff_workers: Optional concurrent `cm find --diff` worker count (`None`
+      uses `FindDiffConfig`'s default).
+    auto_init: Whether to run `init` automatically before repository commands.
+    emitter: Optional `EventEmitter` for stdout payloads; defaults to a discard
+      in-memory stream for `find-diff`, `fix`, and `verify` (`None` for `init`).
+
+  Returns:
+    A `DispatchResult` carrying the exit code and optional runner-authored,
+    source-prefixed error summary.
+  """
+  if command not in _REPO_COMMANDS:
+    return DispatchResult(
+        exit_codes.USAGE,
+        format_source_error("runner", f"unsupported command {command!r}"),
+    )
+
+  repo_path = Path(repo).expanduser().resolve()
+  out_path = Path(out).expanduser().resolve() if out is not None else None
+  cmd_emitter = (
+      emitter if emitter is not None else EventEmitter(stream=io.StringIO())
+  )
+  with contextlib.redirect_stdout(sys.stderr):
+    if command != "init" and auto_init:
+      # Imported lazily so `cm-runner version` does not pull in `yaml`.
+      # pylint: disable-next=import-outside-toplevel
+      from codemender.runner.commands import init
+
+      init_res = init.run_with_result(
+          init.InitConfig(repo=repo_path), adapter, emitter=None
+      )
+      if init_res.exit_code != exit_codes.OK:
+        return init_res
+
+    if command == "init":
+      # Imported lazily so `cm-runner version` does not pull in `yaml`.
+      # pylint: disable-next=import-outside-toplevel
+      from codemender.runner.commands import init
+
+      return init.run_with_result(
+          init.InitConfig(repo=repo_path), adapter, emitter
+      )
+    if command == "find-diff":
+      return find_diff.run_with_result(
+          find_diff.FindDiffConfig(
+              repo=repo_path,
+              base=base,
+              out=out_path,
+              diff_workers=diff_workers,
+          ),
+          adapter,
+          cmd_emitter,
+      )
+    if command == "fix":
+      return fix.run_with_result(
+          fix.FixConfig(finding=finding, repo=repo_path, out=out_path),
+          adapter,
+          cmd_emitter,
+      )
+    # pylint: disable-next=import-outside-toplevel
+    from codemender.runner.commands import verify
+
+    return verify.run_with_result(
+        verify.VerifyConfig(finding=finding, repo=repo_path, out=out_path),
+        adapter,
+        cmd_emitter,
+    )
+
+
 def dispatch(
     command: str,
     adapter: CmAdapter,
@@ -296,55 +388,17 @@ def dispatch(
   Returns:
     A process exit code from `codemender.runner.exit_codes`.
   """
-  if command not in _REPO_COMMANDS:
-    return exit_codes.USAGE
-
-  repo_path = Path(repo).expanduser().resolve()
-  out_path = Path(out).expanduser().resolve() if out is not None else None
-  cmd_emitter = (
-      emitter if emitter is not None else EventEmitter(stream=io.StringIO())
-  )
-  with contextlib.redirect_stdout(sys.stderr):
-    if command != "init" and auto_init:
-      # Imported lazily so `cm-runner version` does not pull in `yaml`.
-      # pylint: disable-next=import-outside-toplevel
-      from codemender.runner.commands import init
-
-      init_rc = init.run(init.InitConfig(repo=repo_path), adapter, emitter=None)
-      if init_rc != exit_codes.OK:
-        return init_rc
-
-    if command == "init":
-      # Imported lazily so `cm-runner version` does not pull in `yaml`.
-      # pylint: disable-next=import-outside-toplevel
-      from codemender.runner.commands import init
-
-      return init.run(init.InitConfig(repo=repo_path), adapter, emitter)
-    if command == "find-diff":
-      return find_diff.run(
-          find_diff.FindDiffConfig(
-              repo=repo_path,
-              base=base,
-              out=out_path,
-              diff_workers=diff_workers,
-          ),
-          adapter,
-          cmd_emitter,
-      )
-    if command == "fix":
-      return fix.run(
-          fix.FixConfig(finding=finding, repo=repo_path, out=out_path),
-          adapter,
-          cmd_emitter,
-      )
-    # pylint: disable-next=import-outside-toplevel
-    from codemender.runner.commands import verify
-
-    return verify.run(
-        verify.VerifyConfig(finding=finding, repo=repo_path, out=out_path),
-        adapter,
-        cmd_emitter,
-    )
+  return dispatch_with_result(
+      command,
+      adapter,
+      repo=repo,
+      base=base,
+      out=out,
+      finding=finding,
+      diff_workers=diff_workers,
+      auto_init=auto_init,
+      emitter=emitter,
+  ).exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:

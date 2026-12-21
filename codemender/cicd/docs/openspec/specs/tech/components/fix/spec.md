@@ -189,7 +189,13 @@ timeouts.
    (under the Layer 1 `report` timeout in
    [Timeouts](../timeouts/spec.md#req-0001)) and read the finding's `status`.
    It MUST be `FIXED`. `cm fix` exits `0` whether or not it produced a patch,
-   so its exit code alone is not trusted.
+   so its exit code alone is not trusted. When `cm fix` exits `0` and
+   `cm report --format json` confirms the imported finding exists with a status
+   other than `FIXED`, the run MUST be classified as a clean `no_fix` (exit `3`
+   with no structured error summary). When any `cm` invocation times out, fails
+   to start, exits non-zero, returns malformed output, or omits the imported
+   finding from `cm`'s database, the run MUST be classified as a `timeout:` or
+   `cm:` failure rather than a clean `no_fix`.
 
 `--bypass-warning` accepts `cm`'s responsibility warning on the caller's behalf,
 as the existing pipeline does. `fix` MUST NOT make more than one `cm fix`
@@ -206,12 +212,13 @@ attempt. Retrying is left to the caller.
   `["fix", "-y", "--bypass-warning", "<new id>"]` (under the Layer 1 `fix` timeout; each `report` / `report import` call bounded by the Layer 1 `report` timeout, [Timeouts](../timeouts/spec.md#req-0001)),
   and `["report", "--format", "json"]`.
 
-#### Scenario: `cm fix` Finishes Without Fixing
+#### Scenario: `cm fix` Finishes Without Fixing (Clean `no_fix`)
 
-- **GIVEN** `cm fix` exits `0` but the finding's status is still `OPEN`
+- **GIVEN** `cm fix` exits `0` and `cm report --format json` confirms the
+  imported finding exists with status `OPEN`
 - **WHEN** `cm-runner fix` reads the status
 - **THEN** it logs the status and `cm`'s output to `stderr`, emits zero bytes on
-  `stdout`, and exits `3`.
+  `stdout`, exits `3`, and reports no structured error summary (clean `no_fix`).
 
 #### Scenario: `cm fix` Times Out
 
@@ -219,7 +226,8 @@ attempt. Retrying is left to the caller.
   ([Timeouts](../timeouts/spec.md#req-0001))
 - **WHEN** the `cm fix` invocation times out
 - **THEN** the command logs the timeout, does not read the status or the diff,
-  emits zero bytes on `stdout`, and exits `3`.
+  emits zero bytes on `stdout`, exits `3`, and classifies the failure with a
+  single-line `timeout:` error summary.
 
 ______________________________________________________________________
 
@@ -245,8 +253,10 @@ to `stdout` **unchanged**:
    caller's Git configuration cannot change the format.
 1. `stdout` MUST contain the diff and nothing else, so that
    `cm-runner fix ... > fix.diff && git apply fix.diff` works.
-1. An empty diff MUST be treated as a failure (exit `3`, zero bytes on
-   `stdout`), even when `cm` reports `FIXED`.
+1. An empty diff when `cm` reports `FIXED` MUST be treated as a contradictory
+   `cm:` failure (exit `3`, zero bytes on `stdout`, with a runner-authored
+   `cm:` error summary), NOT as a clean `no_fix`. A Git diff collection error
+   MUST be treated as a `runner:` failure (exit `3`, zero bytes on `stdout`).
 
 The patch is taken from Git rather than from `cm`, because `cm`'s own copies are
 either mixed with progress text (`cm fix`'s `stdout`), printed in a display
@@ -285,6 +295,16 @@ index 49e349b..71e5662 100644
 - **WHEN** `fix` captures the diff
 - **THEN** `stdout` holds both the new file and the edit.
 
+#### Scenario: Contradictory `FIXED` Status With Empty Diff
+
+- **GIVEN** `cm fix` exits `0` and `cm report --format json` marks the finding
+  `FIXED`, yet the repository working tree has no changes outside `.cm_project`
+  and `.exploit/`
+- **WHEN** `fix` captures the diff
+- **THEN** `fix` logs the discrepancy to `stderr`, emits zero bytes on
+  `stdout`, exits `3`, and classifies the failure as a `cm:` error rather than
+  a clean `no_fix`.
+
 ______________________________________________________________________
 
 ### REQ-0006: Diff File (`--out`) {#req-0006}
@@ -305,7 +325,7 @@ itself writes.
 
 ______________________________________________________________________
 
-### REQ-0007: Environment, Working Tree, and Exit Codes {#req-0007}
+### REQ-0007: Environment, Working Tree, Exit Codes, and Failure Classification {#req-0007}
 
 In accordance with [ADR-0003](../../../../../adr/ADR-0003.md),
 `fix` MUST pass the caller's environment unmodified to `cm` without denylist
@@ -314,7 +334,8 @@ scrubbing or creating `.codemender_cache/`.
 After a successful run, `fix` MUST leave the patch applied in `--repo` and MUST
 NOT commit it. `.cm_project` remains as `cm` left it.
 
-Exit codes, per [ADR-0002](../../../../../adr/ADR-0002.md):
+Exit codes, per [ADR-0002](../../../../../adr/ADR-0002.md), MUST remain
+unchanged:
 
 - `0`: the finding is `FIXED` and a non-empty diff was
   written.
@@ -326,8 +347,38 @@ Exit codes, per [ADR-0002](../../../../../adr/ADR-0002.md):
 
 On exit `2` or `3`, `fix` MUST NOT write any bytes to `stdout`.
 
+When invoked programmatically (for example by an in-process container worker),
+the runner MUST pair the exit code with an optional, strictly runner-authored,
+single-line, source-prefixed error summary (`cm:`, `runner:`, or `timeout:`)
+that MUST NOT embed raw `cm` `stdout` or `stderr`:
+
+- **Exit `0` (success):** no error summary (`None`).
+- **Exit `2` (usage):** `runner:` error summary.
+- **Exit `3` (clean `no_fix`):** no error summary (`None`) **only** when
+  `cm fix` exited `0` and `cm report --format json` confirmed the imported
+  finding exists with a status other than `FIXED`.
+- **Exit `3` (classified failure):**
+  - `timeout:` when `cm report`, `cm report import`, or `cm fix` exceeds its
+    timeout;
+  - `cm:` when `cm report`, `cm report import`, or `cm fix` fails to start,
+    exits non-zero, returns malformed output, adds `!= 1` findings, omits the
+    imported finding from `cm`'s database, or marks the finding `FIXED` with an
+    empty working-tree diff;
+  - `runner:` when repository pre-flight checks, temporary file staging, Git
+    diff collection, or `--out` file writes fail.
+
 #### Scenario: Patch Left Uncommitted Under Inherited Environment
 
 - **GIVEN** a clean repository and a single-finding SARIF file that `cm fix` successfully fixes
 - **WHEN** `cm-runner fix` completes
-- **THEN** `cm` ran with the inherited environment (no `.codemender_cache/`), the patch remains applied and uncommitted in `--repo` alongside `.cm_project`, and `fix` exits `0`.
+- **THEN** `cm` ran with the inherited environment (no `.codemender_cache/`), the patch remains applied and uncommitted in `--repo` alongside `.cm_project`, and `fix` exits `0` with no error summary.
+
+#### Scenario: Programmatic Failure Classification Excludes Raw `cm` Output
+
+- **GIVEN** `cm fix` exits non-zero while writing multi-line diagnostic text to
+  `stdout` and `stderr`
+- **WHEN** `fix` completes
+- **THEN** `cm`'s `stdout` and `stderr` are forwarded to `cm-runner`'s
+  `stderr`, zero bytes are written to `stdout`, the exit code is `3`, and the
+  structured error summary is a single-line `cm:` summary containing none of
+  `cm`'s raw `stdout` or `stderr`.
