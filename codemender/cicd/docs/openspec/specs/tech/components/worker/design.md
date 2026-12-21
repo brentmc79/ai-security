@@ -138,11 +138,15 @@ communicating exclusively through `ArtifactCache` ([ArtifactCache](../artifact-c
      `/tmp/work/{repo,inputs,out}`, reading `RunManifest` via `ArtifactCache`,
      rehydrating `shared/repo.bundle` into `/tmp/work/repo` via `git clone`,
      POSIX mode restoration, and detached `HEAD` checkout, calling
-     `codemender.runner.__main__.dispatch` (which delegates to `init.run`,
-     `find_diff.run`, `fix.run`, and `verify.run`) in-process using `CmAdapter`
+     `codemender.runner.__main__.dispatch_with_result` (which delegates to
+     `init.run_with_result`, `find_diff.run_with_result`,
+     `fix.run_with_result`, and `verify.run_with_result` returning
+     `DispatchResult`) in-process using `CmAdapter`
      with `logging.FileHandler` log capture and stream isolation, trapping
-     `SIGTERM`/`SIGINT` preemption signals, and publishing `ExecutionReceipt`,
-     `runner.log`, and output artifacts with fallback `stderr` log spill.
+     `SIGTERM`/`SIGINT` preemption signals, and publishing `ExecutionReceipt`
+     (with canonical `<source>: <summary>` error tags on all non-clean
+     failures), `runner.log`, and output artifacts with fallback `stderr` log
+     spill.
   4. **Two-Way Door Lazy Cloud Imports:** Because `open_artifact_cache(uri)`
      lazily imports `GcsArtifactCache` (`gcsfs` and `google.cloud`) only when
      `uri.startswith("gs://")`, local Docker/gVisor runs (`file:///cache`) and
@@ -178,27 +182,34 @@ communicating exclusively through `ArtifactCache` ([ArtifactCache](../artifact-c
      modes (`0o755`), and places bounded Git history at `/tmp/work/repo/.git`
      ([Find-Diff `REQ-0002`](../find-diff/spec.md#req-0002)).
 
-### Decision 4: Direct In-Process `codemender.runner.__main__.dispatch` Execution, Stream Isolation & Preemption Receipt Flush
+### Decision 4: Direct In-Process `codemender.runner.__main__.dispatch_with_result` Execution, Source-Prefixed Receipt Classification, Stream Isolation & Preemption Receipt Flush
 
 **Implements:** [REQ-0005](spec.md#req-0005), [REQ-0006](spec.md#req-0006), [REQ-0007](spec.md#req-0007)
 
-- **Choice**: Invoke `codemender.runner.__main__.dispatch` (which delegates to
-  `init.run`, `find_diff.run`, `fix.run`, and `verify.run` in
-  `codemender.runner.commands`) directly in-process using `CmAdapter` (caching
-  the resolved adapter on `self.adapter` rather than spawning a redundant
-  `cm-runner` Python subprocess), attach a `logging.FileHandler` for
-  `/tmp/work/out/runner.log` on the root logger, use a discard
-  `EventEmitter(stream=io.StringIO())` for artifact-producing commands
+- **Choice**: Invoke `codemender.runner.__main__.dispatch_with_result` (which
+  delegates to `init.run_with_result`, `find_diff.run_with_result`,
+  `fix.run_with_result`, and `verify.run_with_result` in
+  `codemender.runner.commands`, returning frozen
+  `DispatchResult(exit_code, error)`) directly in-process using `CmAdapter`
+  (caching the resolved adapter on `self.adapter` rather than spawning a
+  redundant `cm-runner` Python subprocess), normalize and publish canonical
+  single-line `<source>: <summary>` error tags (`cm`, `runner`, `timeout`,
+  `transit`) via `codemender.log_format.format_source_error` on all non-clean
+  failures (leaving `receipt.error = None` on exit `3` exclusively when
+  `command == "fix"` and `DispatchResult.error is None`), attach a
+  `logging.FileHandler` for `/tmp/work/out/runner.log` on the root logger, use a
+  discard `EventEmitter(stream=io.StringIO())` for artifact-producing commands
   (`find-diff`, `fix`, `verify`; `emitter=None` for `init`) while emitting zero
   bytes to `cm-worker`'s own `sys.stdout`, and trap `SIGTERM` (`143`) and
-  `SIGINT` (`130`) via an internal preemption exception to unwind execution and flush a
-  failure `ExecutionReceipt` before exit. Both `sys.stderr` and the `runner.log`
-  `FileHandler` are configured via `codemender.log_format.configure_handler`
-  with the shared plain-text formatter carrying `task_id` and
-  `PackageScopedDebugFilter` ([RepoHost REQ-0013](../repohost/spec.md#req-0013)).
-  `RunManifest` deserialization rejects non-canonical `log_level` values at the
-  wire layer with `ArtifactIntegrityError` (exit `2`) before execution starts.
-  `Worker` then resolves `manifest.log_level` via
+  `SIGINT` (`130`) via an internal preemption exception to unwind execution and
+  flush a `runner:`-tagged failure `ExecutionReceipt` before exit. Both
+  `sys.stderr` and the `runner.log` `FileHandler` are configured via
+  `codemender.log_format.configure_handler` with the shared plain-text formatter
+  carrying `task_id` and `PackageScopedDebugFilter`
+  ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). `RunManifest`
+  deserialization rejects non-canonical `log_level` values at the wire layer
+  with `ArtifactIntegrityError` (exit `2`, tagged `transit:`) before execution
+  starts. `Worker` then resolves `manifest.log_level` via
   `codemender.log_format.apply_log_level`'s fixed allowlist (without
   `getattr(logging, ...)`, whose `critical` to `error` clamp and `info` fallback
   remain strictly as defense-in-depth when the helper is called directly) with
@@ -208,29 +219,45 @@ communicating exclusively through `ArtifactCache` ([ArtifactCache](../artifact-c
 - **Rationale**:
   1. Both `packages/launcher` and `packages/codemender` are installed in the same
      Python virtual environment inside the sandbox container. Calling
-     `codemender.runner.__main__.dispatch` (which constructs `InitConfig`,
-     `FindDiffConfig`, `FixConfig`, and `VerifyConfig` and calls `init.run`,
-     `find_diff.run`, `fix.run`, and `verify.run`) shares command dispatch logic
-     with the CLI while eliminating CLI argument serialization (`build_argv`)
-     and avoiding an extra Python interpreter startup and pipe-reading loop.
-  2. When `SIGTERM` or `SIGINT` raises the internal preemption exception on the main thread, Python unwinds the
+     `codemender.runner.__main__.dispatch_with_result` (which constructs
+     `InitConfig`, `FindDiffConfig`, `FixConfig`, and `VerifyConfig` and calls
+     `init.run_with_result`, `find_diff.run_with_result`,
+     `fix.run_with_result`, and `verify.run_with_result`) shares command
+     dispatch logic with the CLI and preserves coarse CLI exit codes
+     (`0`/`2`/`3`) while returning a structured `DispatchResult` so `Worker`
+     can distinguish clean `fix` `no_fix` (`exit_code=3, error=None`) from
+     classified `cm:`, `timeout:`, and `runner:` failures without parsing raw
+     logs or spawning a redundant Python subprocess.
+  2. Splitting staging and publication exception handling by exception origin
+     ensures `ArtifactCacheError` subclasses (`ArtifactNotFoundError`,
+     `ArtifactIntegrityError`, `InvalidCacheKeyError` on exit `2`;
+     `CacheConfigurationError`, `CachePermissionError`, `CacheTransientError`,
+     and Step 4 upload failures on exit `3`) are tagged `transit:`, whereas
+     local validation errors (`ValidationError`, `ValueError`,
+     `tarfile.TarError`), missing `cm` (`FileNotFoundError`), local `OSError`,
+     preemption signals, and fail-closed non-`fix` fallbacks are tagged
+     `runner:`. Normalizing every non-clean `receipt.error` through
+     `format_source_error` guarantees single-line, length-bounded summaries
+     without raw `cm` `stdout`/`stderr`.
+  3. When `SIGTERM` or `SIGINT` raises the internal preemption exception on the main thread, Python unwinds the
      call stack through `CmAdapter.run`, whose `subprocess.run` context
      automatically kills (`process.kill()`) and reaps (`process.wait()`) any
      active child `cm` binary process without needing custom process-group
      locks or `os.killpg` escalation in `Worker`.
-  3. Per [ADR-0002](../../../../../adr/ADR-0002.md),
+  4. Per [ADR-0002](../../../../../adr/ADR-0002.md),
      [Find-Diff](../find-diff/spec.md) (`REQ-0005`),
      [Fix](../fix/spec.md) (`REQ-0005`), and
      [Verify](../verify/spec.md) (`REQ-0006`), `find-diff`, `fix`, and
      `verify` write their primary payloads (full SARIF JSON or raw binary
      `git diff --binary HEAD` bytes) to `emitter.stream` even when
      `out=Path("/tmp/work/out")` is passed, while auto-`init` (`emitter=None`)
-     and command diagnostics go through Python `logging`. Calling `dispatch`
-     with `emitter=None` uses `EventEmitter(stream=io.StringIO())` for
-     artifact-producing commands to discard duplicate `stdout` payloads while
-     the `logging.FileHandler` captures all `codemender` log records into
-     `/tmp/work/out/runner.log` alongside `sys.stderr`.
-  4. Flushing `receipt.json` and `runner.log` to `ArtifactCache` when
+     and command diagnostics go through Python `logging`. Calling
+     `dispatch_with_result` with `emitter=None` uses
+     `EventEmitter(stream=io.StringIO())` for artifact-producing commands to
+     discard duplicate `stdout` payloads while the `logging.FileHandler`
+     captures all `codemender` log records into `/tmp/work/out/runner.log`
+     alongside `sys.stderr`.
+  5. Flushing `receipt.json` and `runner.log` to `ArtifactCache` when
      the preemption exception is caught (with a `sys.stderr` fallback log spill if
      cache upload fails) ensures the outer `Launcher` always observes a
      deterministic failure receipt and diagnostic log.
@@ -302,12 +329,16 @@ classDiagram
     }
 
     namespace codemender {
-        class runner_commands["codemender.runner.__main__.dispatch -> commands"] {
-            +dispatch()
-            +init.run()
-            +find_diff.run()
-            +fix.run()
-            +verify.run()
+        class DispatchResult {
+            +exit_code: int
+            +error: str | None
+        }
+        class runner_commands["codemender.runner.__main__.dispatch_with_result -> commands"] {
+            +dispatch_with_result() DispatchResult
+            +init.run_with_result() DispatchResult
+            +find_diff.run_with_result() DispatchResult
+            +fix.run_with_result() DispatchResult
+            +verify.run_with_result() DispatchResult
         }
         class CmAdapter
     }
@@ -317,7 +348,8 @@ classDiagram
     ArtifactCache ..> RunManifest : owns wire schema
     ArtifactCache ..> ExecutionReceipt : owns wire schema
     Worker --> ArtifactCache : calls typed protocol methods
-    Worker --> runner_commands : calls dispatch() in-process
+    Worker --> runner_commands : calls dispatch_with_result() in-process
+    runner_commands ..> DispatchResult : returns
     Worker --> CmAdapter : locates & caches or injects
     runner_commands --> CmAdapter : invokes cm binary
 ```
@@ -330,7 +362,7 @@ sequenceDiagram
     participant L as Launcher Client<br/>(LocalDocker / CloudRun)
     participant C as ArtifactCache<br/>(file:// or gs://)
     participant W as Worker Server<br/>(cm-worker / Worker.run_task)
-    participant R as codemender.runner.__main__.dispatch<br/>(init / find_diff / fix / verify)
+    participant R as codemender.runner.__main__.dispatch_with_result<br/>(init / find_diff / fix / verify)
     participant CM as CmAdapter -> cm Binary<br/>(Inside Sandbox)
 
     L->>C: put_repo_archive(...) & put_finding(...)
@@ -350,13 +382,13 @@ sequenceDiagram
         W->>C: get_finding(manifest.finding_key, "/tmp/work/inputs/<stem>.sarif")
     end
 
-    Note over W,CM: Step 3: Execute codemender.runner.__main__.dispatch In-Process (Stream-Isolated)
-    W->>R: Attach FileHandler(runner.log) & call dispatch(command, adapter, ...)
+    Note over W,CM: Step 3: Execute dispatch_with_result() In-Process (Stream-Isolated)
+    W->>R: Attach FileHandler(runner.log) & call dispatch_with_result(command, adapter, ...)
     R->>CM: Invoke cm via CmAdapter
     CM-->>R: Exit code + SARIF / Diff artifacts written to /tmp/work/out
-    R-->>W: Python logging -> sys.stderr & /tmp/work/out/runner.log
+    R-->>W: DispatchResult(exit_code, error) + logs -> sys.stderr & runner.log
 
-    Note over W,C: Step 4: Publish Raw-Byte Artifacts & ExecutionReceipt
+    Note over W,C: Step 4: Publish Raw-Byte Artifacts & Source-Tagged ExecutionReceipt
     W->>C: put_task_output(task_id, "runner.log", ...)
     W->>C: put_task_output(task_id, "<artifact>", ...)
     W->>C: put_receipt(task_id, ExecutionReceipt)
@@ -434,13 +466,13 @@ and [ArtifactCache](../artifact-cache/spec.md) (`launcher.cache.errors.ArtifactC
 `Worker.run_task` and `cm-worker` map all outcomes to five deterministic exit
 codes:
 
-| Exit Code | Constant / Signal | Receipt `status` | Triggering Conditions & `ArtifactCacheError` Mapping |
-| :--- | :--- | :--- | :--- |
-| `0` | `exit_codes.OK` | `"SUCCESS"` | `codemender` command completed with exit code `0` (regardless of whether `finding_count` is `0` or `> 0`) and required output artifacts were published to `ArtifactCache`. |
-| `2` | `exit_codes.USAGE` | `"FAILURE"` (or no receipt if `--cache-uri`/`--task-id`/`--work-dir` CLI flags are missing/invalid) | CLI argument error (`--cache-uri`, `--task-id`, or `--work-dir` missing/invalid, including unschemed `--cache-uri` strings rejected by `open_artifact_cache`); `ArtifactNotFoundError`, `ArtifactIntegrityError`, or `InvalidCacheKeyError` when reading `tasks/<task_id>/input/manifest.json`, `shared/repo.bundle`, or `finding_key` in Steps 1–2; `manifest.json` failing `RunManifest` validation (`ValidationError`, `ValueError`); bundle cloning failing (`git clone` failure); or `codemender` command returning exit code `2`. |
-| `3` | `exit_codes.FAILED` | `"FAILURE"` | Normal `codemender` exit code `3` (e.g., `fix` producing no patch, recorded with `receipt.error = None` and diagnostics in `runner.log`); or worker/infrastructure failures recorded with a non-empty `receipt.error`: `CacheConfigurationError`, `CachePermissionError`, or `CacheTransientError` when opening `--cache-uri` or accessing `ArtifactCache`; `cm` binary not found (`FileNotFoundError`); `codemender` returning any unexpected non-zero exit code (`!= 2` and `!= 3`); or an unexpected storage/IO/validation exception (`ArtifactCacheError`, `OSError`, `ValidationError`) during execution or Step 4 output publishing. |
-| `130` | `EXIT_SIGINT` (`SIGINT`, `128 + 2`) | `"FAILURE"` | Worker received `SIGINT`; active task interrupted and preemption receipt flushed. |
-| `143` | `EXIT_SIGTERM` (`SIGTERM`, `128 + 15`) | `"FAILURE"` | Worker received `SIGTERM` (e.g., Cloud Run Job task timeout/preemption or `docker stop`); active task interrupted and preemption receipt flushed. |
+| Exit Code | Constant / Signal | Receipt `status` | Receipt `error` (`<source>: <summary>`) | Triggering Conditions & `ArtifactCacheError` Mapping |
+| :--- | :--- | :--- | :--- | :--- |
+| `0` | `exit_codes.OK` | `"SUCCESS"` | `None` | `codemender` command completed with exit code `0` (regardless of whether `finding_count` is `0` or `> 0`) and required output artifacts were published to `ArtifactCache`. |
+| `2` | `exit_codes.USAGE` | `"FAILURE"` (or no receipt if CLI flags are missing/invalid) | `transit: ...` or `runner: ...` (single-line) | **CLI flags (no receipt):** `--cache-uri`, `--task-id`, or `--work-dir` missing/invalid, including unschemed `--cache-uri` strings rejected by `open_artifact_cache`. **`transit:`:** `ArtifactNotFoundError`, `ArtifactIntegrityError`, or `InvalidCacheKeyError` when reading `tasks/<task_id>/input/manifest.json`, `shared/repo.bundle`, or `finding_key` in Steps 1–2. **`runner:`:** local `ValidationError`, `ValueError`, or `tarfile.TarError` (including `git clone` failure on a corrupted bundle), or `codemender` returning exit code `2` (propagating `DispatchResult.error` or falling back to `runner:`). |
+| `3` | `exit_codes.FAILED` | `"FAILURE"` | `None` (clean `fix` `no_fix` only) or `cm:` / `timeout:` / `runner:` / `transit:` (single-line) | **Clean `fix` `no_fix` (`error = None`):** `command == "fix"` completed with `DispatchResult(3, None)` and Step 4 upload succeeded. **Classified command failure (`cm:` / `timeout:` / `runner:`):** `DispatchResult.error` propagated from `dispatch_with_result()` (including auto-`init` failures and contradictory `fix` `FIXED`-with-empty-diff `cm:` failures), or fail-closed `runner:` when a non-`fix` command omits `error` or returns an unexpected non-zero exit code (`!= 2` and `!= 3`). **`transit:`:** `CacheConfigurationError`, `CachePermissionError`, `CacheTransientError`, or other `ArtifactCacheError` when opening `--cache-uri`, staging inputs, or uploading Step 4 outputs. **`runner:`:** `cm` binary not found (`FileNotFoundError`) or non-cache `OSError` during staging, execution, or Step 4 output publication. |
+| `130` | `EXIT_SIGINT` (`SIGINT`, `128 + 2`) | `"FAILURE"` | `runner: ...` (single-line) | Worker received `SIGINT`; active task interrupted and preemption receipt flushed. |
+| `143` | `EXIT_SIGTERM` (`SIGTERM`, `128 + 15`) | `"FAILURE"` | `runner: ...` (single-line) | Worker received `SIGTERM` (e.g., Cloud Run Job task timeout/preemption or `docker stop`); active task interrupted and preemption receipt flushed. |
 
 ## Security, Signal Handling & Failure-Spill Details
 
@@ -474,10 +506,10 @@ non-main thread and restoring previous signal handlers in a `finally` block when
   `subprocess.run`'s built-in exception handler automatically kills and reaps any
   active child `cm` process.
 - The command-staging helper catches the preemption exception, appends the signal
-  notice to `runner.log`, and returns `(command_name, exit_code, error_str)` so
+  notice to `runner.log`, and returns `(command_name, exit_code, format_source_error("runner", str(sig_exc)))` so
   the result-publication helper uploads `tasks/<task_id>/output/runner.log` and
   `tasks/<task_id>/output/receipt.json` (`status="FAILURE"`, `exit_code=143` or
-  `130`) to `ArtifactCache` before returning `exit_code`.
+  `130`, single-line `runner:`-prefixed `error`) to `ArtifactCache` before returning `exit_code`.
 
 ### Fallback `stderr` Log Spill
 
@@ -521,26 +553,39 @@ executed by `make test`:
      `finding_key` for `fix`/`verify`, unknown command) producing exit code `2`
      and failure receipts.
    - Verify that `ArtifactNotFoundError`, `ArtifactIntegrityError`, and
-     `InvalidCacheKeyError` during input staging map to exit code `2`, while
+     `InvalidCacheKeyError` during input staging map to exit code `2` with
+     `transit:`-prefixed `receipt.error`, local `ValidationError`/`ValueError`/
+     `TarError` map to exit code `2` with `runner:`-prefixed `receipt.error`,
      `CacheConfigurationError`, `CachePermissionError`, and
-     `CacheTransientError` map to exit code `3`.
+     `CacheTransientError` (during staging or Step 4 upload) map to exit code
+     `3` with `transit:`-prefixed `receipt.error`, and missing `cm` or local
+     `OSError` map to exit code `3` with `runner:`-prefixed `receipt.error`.
 4. **Git Bundle Rehydration, Corrupt-Bundle Rejection & Permission Preservation Tests:**
    - Stage missing or corrupted `shared/repo.bundle` payloads in `ArtifactCache`
      and assert `Worker` rejects `git clone` failure cleanly and records a
-     failure receipt with exit code `2`.
+     failure receipt with exit code `2` (`transit:` for missing bundle,
+     `runner:` for corrupt bundle).
    - Verify `0o755` executable mode preservation and detached `HEAD` checkout
      upon `git clone` from `shared/repo.bundle`.
-5. **End-to-End 4-Step Task Execution Tests (`find-diff`, `fix`, `verify`):**
+5. **End-to-End 4-Step Task Execution & Error Classification Tests (`find-diff`, `fix`, `verify`):**
    - Using `LocalArtifactCache(self.cache_dir)`, an injected
-     `CmAdapter`, and mocked `codemender.runner.commands.{init,find_diff,fix,verify}.run`
-     handlers, verify that `Worker.run_task` stages `shared/repo.bundle` and
-     `findings/finding-001.sarif`, invokes the command handlers with the expected
-     typed config objects, uploads `report.sarif` / `finding-001.diff` /
-     `finding-001.sarif`, `runner.log`, and `receipt.json` (with accurate
-     `finding_count`), and cleans `work_dir`.
+     `CmAdapter`, and mocked
+     `codemender.runner.commands.{init,find_diff,fix,verify}.run_with_result`
+     handlers returning `DispatchResult`, verify that `Worker.run_task` stages
+     `shared/repo.bundle` and `findings/finding-001.sarif`, invokes the command
+     handlers with the expected typed config objects, uploads `report.sarif` /
+     `finding-001.diff` / `finding-001.sarif`, `runner.log`, and `receipt.json`
+     (with accurate `finding_count`, `error=None` only for success and clean
+     `fix` `no_fix`, and single-line `<source>: <summary>` tags for all
+     classified failures), and cleans `work_dir`.
+   - In `packages/launcher/src/launcher/test_cm_worker_e2e.py`, verify real
+     subprocess `cm-worker` + `Launcher` end-to-end behavior across clean `fix`
+     `no_fix` vs. non-clean `fix`/`find-diff`/`verify` exit-3 failures,
+     older-worker `exit_code=3, error=None` receipts, and forward-compatible
+     `error_code` receipts.
 6. **Preemption Signal (`SIGTERM` / `SIGINT`) & Fallback Log Spill Tests:**
    - Run `Worker.run_task` with a slow mocked command handler, send `SIGTERM` /
      `SIGINT`, and verify task interruption and `receipt.json` publication with
-     exit codes `143` and `130`.
+     exit codes `143` and `130` and single-line `runner:`-prefixed `error`.
    - Simulate `ArtifactCache` upload failure on a non-zero exit and assert
      that `FALLBACK LOG SPILL` is written to `sys.stderr`.

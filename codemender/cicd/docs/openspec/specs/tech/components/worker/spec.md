@@ -224,22 +224,28 @@ from `ArtifactCache` and deserialize it into a `RunManifest`:
    - When `diff_workers` is provided, it MUST be an integer in the inclusive
      range `1..16` ([Find-Diff](../find-diff/spec.md) `REQ-0002`).
 3. **Failure Handling (`ArtifactCacheError` & Validation Mapping):**
-   - **Exit Code `2`:** If reading `manifest.json` raises
+   - **Exit Code `2` (`transit:`):** If reading `manifest.json` raises
      `ArtifactNotFoundError`, `ArtifactIntegrityError`, or
-     `InvalidCacheKeyError`, or if `manifest.json` specifies an unknown
-     `command`, omits required command-specific fields, or provides an
-     out-of-range field (`ValidationError` / `ValueError`), `Worker` MUST log
-     the validation error to `stderr` and `work_dir / "out" / "runner.log"`,
-     publish an `ExecutionReceipt` with `status="FAILURE"`, `exit_code=2`, and
-     a non-empty `error` string to `tasks/<task_id>/output/receipt.json` (along
-     with `tasks/<task_id>/output/runner.log`), and return exit code `2`.
-   - **Exit Code `3`:** If reading `manifest.json`
-     raises `CacheConfigurationError`, `CachePermissionError`, or
-     `CacheTransientError`, `Worker` MUST log the error to `stderr` and
-     `work_dir / "out" / "runner.log"`, attempt to publish a failure
-     `ExecutionReceipt` (`status="FAILURE"`, `exit_code=3`, and a non-empty
-     `error` string), spill `runner.log` to `sys.stderr` if cache upload fails,
-     and return exit code `3`.
+     `InvalidCacheKeyError` (including malformed JSON, unknown `command`,
+     missing required command-specific fields, or out-of-range fields rejected
+     during cache deserialization), `Worker` MUST log the validation error to
+     `stderr` and `work_dir / "out" / "runner.log"`, publish an
+     `ExecutionReceipt` with `status="FAILURE"`, `exit_code=2`, and a
+     single-line `transit:`-prefixed `error` string to
+     `tasks/<task_id>/output/receipt.json` (along with
+     `tasks/<task_id>/output/runner.log`), and return exit code `2`.
+   - **Exit Code `2` (`runner:`):** If local workspace or manifest validation
+     raises `ValidationError` or `ValueError`, `Worker` MUST log the validation
+     error to `stderr` and `work_dir / "out" / "runner.log"`, publish a failure
+     `ExecutionReceipt` with `status="FAILURE"`, `exit_code=2`, and a
+     single-line `runner:`-prefixed `error` string, and return exit code `2`.
+   - **Exit Code `3` (`transit:`):** If reading `manifest.json` raises
+     `CacheConfigurationError`, `CachePermissionError`, `CacheTransientError`,
+     or any other `ArtifactCacheError`, `Worker` MUST log the error to `stderr`
+     and `work_dir / "out" / "runner.log"`, attempt to publish a failure
+     `ExecutionReceipt` (`status="FAILURE"`, `exit_code=3`, and a single-line
+     `transit:`-prefixed `error` string), spill `runner.log` to `sys.stderr` if
+     cache upload fails, and return exit code `3`.
 
 #### Scenario: Valid `fix` Manifest Resolves Finding Key
 
@@ -257,8 +263,8 @@ from `ArtifactCache` and deserialize it into a `RunManifest`:
 - **WHEN** `Worker` executes task `fix-001`
 - **THEN** `Worker` writes the validation error to
   `work_dir / "out" / "runner.log"`, publishes `tasks/fix-001/output/receipt.json`
-  with `status="FAILURE"`, `exit_code=2`, and a non-empty `error` message,
-  uploads `tasks/fix-001/output/runner.log`, and returns `2`.
+  with `status="FAILURE"`, `exit_code=2`, and a single-line `transit:`-prefixed
+  `error` message, uploads `tasks/fix-001/output/runner.log`, and returns `2`.
 
 ______________________________________________________________________
 
@@ -292,13 +298,20 @@ free of untracked staging or output files ([Fix](../fix/spec.md) `REQ-0003`,
 
 If fetching `shared/repo.bundle` or `manifest.finding_key` from `ArtifactCache`
 raises `ArtifactNotFoundError`, `ArtifactIntegrityError`, or
-`InvalidCacheKeyError`, or if `git clone` fails, `Worker` MUST record an
-`ExecutionReceipt` with `status="FAILURE"`, `exit_code=2`, and a non-empty `error`
-string and return `2`. If `ArtifactCache` raises `CacheConfigurationError`,
-`CachePermissionError`, or `CacheTransientError` during workspace staging,
-`Worker` MUST record a failure receipt with `exit_code=3` and a non-empty
-`error` string (or spill `runner.log` to `sys.stderr` if cache upload fails) and
-return `3`.
+`InvalidCacheKeyError`, `Worker` MUST record an `ExecutionReceipt` with
+`status="FAILURE"`, `exit_code=2`, and a single-line `transit:`-prefixed `error`
+string, and return `2`. If `git clone` or local archive/workspace validation
+fails (`ValidationError`, `ValueError`, or archive extraction error), `Worker`
+MUST record an `ExecutionReceipt` with `status="FAILURE"`, `exit_code=2`, and a
+single-line `runner:`-prefixed `error` string, and return `2`. If
+`ArtifactCache` raises `CacheConfigurationError`, `CachePermissionError`,
+`CacheTransientError`, or any other `ArtifactCacheError` during workspace
+staging, `Worker` MUST record a failure receipt with `exit_code=3` and a
+single-line `transit:`-prefixed `error` string (or spill `runner.log` to
+`sys.stderr` if cache upload fails) and return `3`. If a local OS I/O error
+(`OSError`) occurs during workspace staging, `Worker` MUST record a failure
+receipt with `exit_code=3` and a single-line `runner:`-prefixed `error` string
+and return `3`.
 
 #### Scenario: Rehydrating Repository from Bundle With Executable Script Permissions
 
@@ -313,8 +326,10 @@ return `3`.
 
 - **GIVEN** `shared/repo.bundle` does not exist in `ArtifactCache` or is corrupted
 - **WHEN** `Worker` executes Step 2
-- **THEN** `Worker` records an `ExecutionReceipt` with `status="FAILURE"`, `exit_code=2`,
-  and returns exit code `2`.
+- **THEN** `Worker` records an `ExecutionReceipt` with `status="FAILURE"`,
+  `exit_code=2`, and a single-line `transit:`-prefixed `error` string (when the
+  bundle is missing from `ArtifactCache`) or `runner:`-prefixed `error` string
+  (when `git clone` rejects a corrupted bundle), and returns exit code `2`.
 
 ______________________________________________________________________
 
@@ -323,16 +338,21 @@ ______________________________________________________________________
 In Step 3, `Worker` MUST execute the requested `codemender` command in process
 against the staged repository and output directories:
 
-1. **In-Process Command Execution:**
+1. **In-Process Command Execution & Error Classification:**
    - Resolve a working `cm` CLI (via the injected adapter or `$PATH` lookup with
      `cm --version` verification, failing the task with exit code `3` and a
-     non-empty `receipt.error` if `cm` is unavailable or fails verification).
+     single-line `runner:`-prefixed `receipt.error` if `cm` is unavailable or
+     fails verification).
    - Dispatch `manifest.command` (`init`, `find-diff`, `fix`, or `verify`) in
-     process targeting `work_dir / "repo"` and `work_dir / "out"`:
+     process targeting `work_dir / "repo"` and `work_dir / "out"`, receiving
+     both the command's exit code and its optional runner-authored,
+     single-line, source-prefixed error summary (`cm:`, `runner:`, or
+     `timeout:`, never embedding raw `cm` `stdout` or `stderr`):
      - For repository commands (`find-diff`, `fix`, `verify`), `Worker` MUST run
        automatic `init` pre-flight validation first unless `"--no-init"` is
        present in `manifest.extra_args`, aborting early before the main command
-       if `init` exits non-zero.
+       if `init` exits non-zero while preserving `init`'s exit code and
+       source-prefixed error summary (`cm:`, `runner:`, or `timeout:`).
      - `init`: writes (overwriting any existing) global
        `~/.codemender/config.yaml` and validates
        environment readiness against `work_dir / "repo"` per
@@ -419,38 +439,59 @@ publish all task outputs to `tasks/<task_id>/output/` in `ArtifactCache`:
      to the count of results that are not dismissed (`properties.status != "DISMISSED"`
      and no suppression entry, per [Verify](../verify/spec.md) `REQ-0005`),
      defaulting to `0` if no SARIF file exists or if parsing fails.
-3. **Receipt Serialization & Error Disambiguation (`no_fix` vs. Infrastructure Failure):**
+3. **Receipt Serialization & Source-Prefixed Error Disambiguation (`no_fix` vs. Classified Failure):**
    - Write `ExecutionReceipt` to `tasks/<task_id>/output/receipt.json`
      containing `status` (`"SUCCESS"` when `exit_code == 0`, `"FAILURE"`
      otherwise), `exit_code`, `command`, `task_id`, `started_at`,
      `completed_at`, `duration_seconds`, `finding_count`, `artifacts`, and
      `error`:
      - When `exit_code == 0`, `error` MUST be `None` (`null`).
-     - When the `codemender` command runs to completion and returns non-zero
-       exit code `3` (for example, `fix` returning `3` when no valid patch
-       could be synthesized per [Fix](../fix/spec.md) `REQ-0007`), `Worker`
-       MUST still complete Step 4 and publish `runner.log` and `receipt.json`
-       with `status="FAILURE"`, `exit_code=3`, and `error=None` (`null`),
-       allowing downstream [Launcher REQ-0004](../launcher/spec.md#req-0004)
-       and [RepoHost REQ-0003](../repohost/spec.md#req-0003) to
-       distinguish a normal `no_fix` outcome (`error is None`, diagnostics in
-       `runner.log`) from a worker/infrastructure failure.
-     - When `Worker` itself encounters a manifest/archive validation error
-       (`exit_code == 2`), `codemender` usage error (`exit_code == 2`), missing
-       `cm` binary (`FileNotFoundError`), `ArtifactCacheError` / storage I/O
-       exception, or preemption signal (`130` / `143`), `error` MUST be a
-       non-empty human-readable string describing the failure.
+     - When `command == "fix"` finishes with exit code `3` and the runner
+       reports a genuine clean `no_fix` (no error summary per
+       [Fix](../fix/spec.md#req-0007) `REQ-0007`), `Worker` MUST still complete
+       Step 4 and publish `runner.log` and `receipt.json` with
+       `status="FAILURE"`, `exit_code=3`, and `error=None` (`null`), allowing
+       downstream [Launcher REQ-0004](../launcher/spec.md#req-0004) and
+       [RepoHost REQ-0003](../repohost/spec.md#req-0003) to distinguish a clean
+       `no_fix` outcome (`error is None`, diagnostics in `runner.log`) from a
+       failure.
+     - For every other non-zero outcome, `receipt.error` MUST be a non-empty,
+       single-line, length-bounded `<source>: <summary>` string whose leading
+       `<source>` is one of the canonical sources `cm`, `runner`, `timeout`, or
+       `transit`:
+       - **Classified command exit `3`:** Propagate the runner's
+         source-prefixed error summary (`cm:`, `timeout:`, or `runner:`) for
+         failed `fix`, `find-diff`, `verify`, and `init` tasks (including
+         auto-`init` failures and contradictory `fix` `FIXED`-with-empty-diff
+         `cm:` failures). If a non-`fix` command returns exit `3` without an
+         error summary, `Worker` MUST fail closed with a `runner:`-prefixed
+         summary.
+       - **Command usage error (`exit_code == 2`) or unexpected exit code:**
+         Propagate the runner's source-prefixed error summary when present, or
+         fall back to a `runner:`-prefixed summary.
+       - **Staging, cache, OS, missing `cm`, and preemption failures:** Tag
+         `ArtifactCacheError` failures (`ArtifactNotFoundError`,
+         `ArtifactIntegrityError`, `InvalidCacheKeyError` on exit `2`;
+         `CacheConfigurationError`, `CachePermissionError`,
+         `CacheTransientError`, or other `ArtifactCacheError` on exit `3` or
+         Step 4 upload failure) with `transit:`, and tag local validation
+         errors (`ValidationError`, `ValueError`, archive errors on exit `2`),
+         missing `cm` (`FileNotFoundError`), non-cache `OSError` (including
+         Step 4 local upload I/O errors), and preemption signals (`130`/`143`)
+         with `runner:`.
 4. **Exit Code Propagation:**
-   - If the `codemender` command returns `0`, `Worker` MUST return `0`
-     regardless of `finding_count`.
+   - If the `codemender` command returns `0` and Step 4 publication succeeds,
+     `Worker` MUST return `0` regardless of `finding_count`.
    - If the `codemender` command returns `2` (usage error), `Worker` MUST return
      `2`.
    - If the `codemender` command returns any other non-zero code (or `cm` is
-     missing), or if `ArtifactCache` raises `CacheConfigurationError`,
-     `CachePermissionError`, `CacheTransientError`, or any `ArtifactCacheError`
-     during Step 4 publication, `Worker` MUST map the return code to `3`
-     (execution failure, unless preserving an earlier exit code `2`, `130`, or
-     `143`) while recording the failure details in `receipt.json`.
+     missing), or if Step 4 output/receipt publication raises
+     `ArtifactCacheError` or `OSError`, `Worker` MUST map the return code to
+     `3` (execution failure, unless preserving an earlier exit code `2`, `130`,
+     or `143`). When output upload fails and no prior error was recorded
+     (including after exit `0` or a clean `fix` `no_fix`), `Worker` MUST set
+     `receipt.error` to a single-line `transit:`-prefixed summary for
+     `ArtifactCacheError` or a `runner:`-prefixed summary for `OSError`.
 5. **Fallback Log Spill on Cache Upload Failure:**
    - If `exit_code != 0` and uploading `runner.log` or `receipt.json` to
      `ArtifactCache` raises `CacheConfigurationError`, `CachePermissionError`,
@@ -472,15 +513,25 @@ publish all task outputs to `tasks/<task_id>/output/` in `ArtifactCache`:
   `artifacts["patch"] == "tasks/fix-finding-001/output/finding-001.diff"`, and
   `Worker` returns `0`.
 
-#### Scenario: `fix` Returning Exit Code 3 ("No Fix") Still Publishes Receipt With `error=None`
+#### Scenario: Clean `fix` Exit Code 3 ("No Fix") Publishes Receipt With `error=None`
 
-- **GIVEN** `fix` finishes with exit code `3` without producing a `.diff`
-  file in `/tmp/work/out`
+- **GIVEN** `fix` finishes with exit code `3` and no error summary (genuine
+  clean `no_fix` without producing a `.diff` file in `/tmp/work/out`)
 - **WHEN** `Worker` executes Step 4 for task `fix-finding-001`
 - **THEN** `Worker` uploads `tasks/fix-finding-001/output/runner.log` and
   `tasks/fix-finding-001/output/receipt.json` with `status="FAILURE"`,
   `exit_code=3`, `error=None`, and `artifacts == {"log": "tasks/fix-finding-001/output/runner.log"}`,
   and returns `3`.
+
+#### Scenario: Classified `fix` Exit Code 3 Failure Publishes Source-Prefixed `receipt.error`
+
+- **GIVEN** `fix` finishes with exit code `3` due to a `cm` error, timeout, or
+  runner failure (carrying a `cm:`, `timeout:`, or `runner:` error summary)
+- **WHEN** `Worker` executes Step 4 for task `fix-finding-001`
+- **THEN** `Worker` uploads `tasks/fix-finding-001/output/runner.log` and
+  `tasks/fix-finding-001/output/receipt.json` with `status="FAILURE"`,
+  `exit_code=3`, and a non-empty, single-line source-prefixed `error` string
+  matching the failure source, and returns `3`.
 
 #### Scenario: `verify` Dismissing a Finding Sets `finding_count` to 0
 
@@ -499,8 +550,10 @@ publish all task outputs to `tasks/<task_id>/output/` in `ArtifactCache`:
   `ArtifactCache` raises `CacheTransientError` (or `OSError`) during output
   synchronization
 - **WHEN** `Worker` finalizes the failed task
-- **THEN** `Worker` writes the framed `FALLBACK LOG SPILL` block containing
-  `runner.log` to `sys.stderr` and returns exit code `3`.
+- **THEN** `Worker` records a `transit:` (for `ArtifactCacheError`) or
+  `runner:` (for `OSError`) fallback `receipt.error` when no primary error was
+  already recorded, writes the framed `FALLBACK LOG SPILL` block containing
+  `runner.log` to `sys.stderr`, and returns exit code `3`.
 
 ______________________________________________________________________
 
@@ -518,9 +571,9 @@ gracefully
 2. **Preemption Receipt & Log Flush:** Before terminating, `Worker` MUST write
    and upload a failure `ExecutionReceipt` (`status="FAILURE"`,
    `exit_code=143` for `SIGTERM` or `exit_code=130` for `SIGINT`, with a
-   non-empty `error` string indicating signal preemption) and `runner.log` to
-   `tasks/<task_id>/output/` in `ArtifactCache` (falling back to `stderr` log
-   spill if cache upload fails).
+   non-empty, single-line `runner:`-prefixed `error` string indicating signal
+   preemption) and `runner.log` to `tasks/<task_id>/output/` in `ArtifactCache`
+   (falling back to `stderr` log spill if cache upload fails).
 3. **Standard Exit Codes:** `cm-worker` MUST exit with code `143` on `SIGTERM`
    and code `130` on `SIGINT`.
 
@@ -530,13 +583,13 @@ gracefully
 - **WHEN** the container receives `SIGTERM`
 - **THEN** `Worker` interrupts the active task, uploads
   `tasks/<task_id>/output/runner.log` and `tasks/<task_id>/output/receipt.json`
-  with `status="FAILURE"`, `exit_code=143`, and a non-empty `error` string,
-  cleans `work_dir`, and exits with code `143`.
+  with `status="FAILURE"`, `exit_code=143`, and a single-line `runner:`-prefixed
+  `error` string, cleans `work_dir`, and exits with code `143`.
 
 #### Scenario: Interactive Abort via `SIGINT` Returns Exit Code 130
 
 - **GIVEN** `Worker` is executing a task when `SIGINT` is delivered
 - **WHEN** the signal handler runs
 - **THEN** `Worker` interrupts the active task, flushes `receipt.json` with
-  `status="FAILURE"`, `exit_code=130`, and a non-empty `error` string, and exits
-  with code `130`.
+  `status="FAILURE"`, `exit_code=130`, and a single-line `runner:`-prefixed
+  `error` string, and exits with code `130`.

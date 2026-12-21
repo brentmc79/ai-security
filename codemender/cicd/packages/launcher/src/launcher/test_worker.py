@@ -48,8 +48,10 @@ from unittest import mock
 
 from codemender.cm import CmAdapter
 from codemender.log_format import (
+    MAX_ERROR_SUMMARY_LENGTH,
     PACKAGE_LOGGERS,
     PackageScopedDebugFilter,
+    extract_error_source,
     get_task_id,
     restore_log_levels,
     snapshot_log_levels,
@@ -62,8 +64,12 @@ from codemender.runner.commands import verify
 from launcher.base import EXIT_EXECUTION_FAILURE
 from launcher.base import EXIT_OK
 from launcher.base import EXIT_USAGE_ERROR
+from launcher.cache import ArtifactIntegrityError
+from launcher.cache import ArtifactNotFoundError
+from launcher.cache import CacheConfigurationError
 from launcher.cache import CachePermissionError
 from launcher.cache import CacheTransientError
+from launcher.cache import InvalidCacheKeyError
 from launcher.cache import LocalArtifactCache
 from launcher.cache import RunManifest
 from launcher.cache import ValidationError
@@ -491,7 +497,8 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.cache.get_bytes(fix_receipt.artifacts["patch"]), raw_diff
     )
 
-    # 2. Normal `no_fix` (fix.run returns 3): status="FAILURE", error=None.
+    # 2. Clean `no_fix` (fix.run_with_result returns exit 3, error=None):
+    # status="FAILURE", error=None.
     def _fake_nofix(
         cfg: fix.FixConfig, adapter: CmAdapter, emitter=None
     ) -> DispatchResult:
@@ -560,7 +567,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
     )
 
   def test_validation_and_tar_slip_errors_publish_exit_2_receipt(self):
-    # Case 1: Invalid manifest missing finding_key for fix.
+    # Case 1: Invalid manifest missing finding_key for fix -> transit exit 2.
     self.cache.put_json(
         "tasks/bad-fix/input/manifest.json",
         {"command": "fix", "task_id": "bad-fix"},
@@ -571,6 +578,8 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertEqual(receipt.status, "FAILURE")
     self.assertEqual(receipt.exit_code, EXIT_USAGE_ERROR)
     self.assertTrue(receipt.error)
+    self.assertEqual(extract_error_source(receipt.error), "transit")
+    self.assertNotIn("\n", receipt.error or "")
 
     # Case 2: Non-canonical log_level in manifest.json fails with exit code 2.
     for idx, bad_level in enumerate(("getLogger", "trace", "critical")):
@@ -585,8 +594,10 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.assertEqual(bad_level_receipt.status, "FAILURE")
         self.assertEqual(bad_level_receipt.exit_code, EXIT_USAGE_ERROR)
         self.assertTrue(bad_level_receipt.error)
+        self.assertEqual(extract_error_source(bad_level_receipt.error), "transit")
+        self.assertNotIn("\n", bad_level_receipt.error or "")
 
-    # Case 3: Corrupted repository bundle fails with exit code 2.
+    # Case 3: Corrupted repository bundle fails git clone -> runner exit 2.
     bad_bundle = self.tmp_path / "bad.bundle"
     bad_bundle.write_bytes(b"corrupted bundle data")
     self.cache.put_repo_archive(bad_bundle)
@@ -596,10 +607,12 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertEqual(bundle_receipt.status, "FAILURE")
     self.assertEqual(bundle_receipt.exit_code, EXIT_USAGE_ERROR)
     self.assertTrue(bundle_receipt.error)
+    self.assertEqual(extract_error_source(bundle_receipt.error), "runner")
+    self.assertNotIn("\n", bundle_receipt.error or "")
 
   def test_infrastructure_errors_and_fallback_log_spill(self):
     self.cache.put_manifest("init", RunManifest(command="init", task_id="init"))
-    # Missing cm binary -> exit code 3 with non-empty error (non-main thread).
+    # Missing cm binary -> exit code 3 with runner:-tagged error (non-main thread).
     worker = Worker(self.cache, work_dir=self.work_dir)
     thread_rc: list[int] = []
     with mock.patch.object(CmAdapter, "locate", return_value=None):
@@ -612,6 +625,8 @@ class TestWorkerTaskExecution(unittest.TestCase):
     receipt = self.cache.get_receipt("init")
     self.assertEqual(receipt.exit_code, EXIT_EXECUTION_FAILURE)
     self.assertTrue(receipt.error)
+    self.assertEqual(extract_error_source(receipt.error), "runner")
+    self.assertNotIn("\n", receipt.error or "")
 
     # Cache error on Step 1 + output/receipt upload failure -> single log spill.
     stderr_buf = io.StringIO()
@@ -706,6 +721,9 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.assertEqual(receipt.status, "FAILURE")
         self.assertEqual(receipt.exit_code, expected_rc)
         self.assertTrue(receipt.error)
+        self.assertEqual(extract_error_source(receipt.error), "runner")
+        self.assertIn(sig.name, receipt.error or "")
+        self.assertNotIn("\n", receipt.error or "")
         self.assertFalse(self.work_dir.exists())
 
   # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
@@ -866,6 +884,453 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertTrue(lines[0].endswith("line1"))
     self.assertEqual(lines[1], "std::vector<int>")
     self.assertEqual(lines[2], "::error::x")
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  def test_fix_exit_3_source_prefixed_failures_and_clean_no_fix(self):
+    sarif_file = self.tmp_path / "finding-001.sarif"
+    sarif_file.write_text(
+        '{"version": "2.1.0", "runs": [{"results": [{"ruleId": "R1"}]}]}',
+        encoding="utf-8",
+    )
+    finding_key = self.cache.put_finding("finding-001", sarif_file)
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+
+    cases = (
+        ("clean-no-fix", DispatchResult(EXIT_EXECUTION_FAILURE, None), None),
+        (
+            "cm-failure",
+            DispatchResult(
+                EXIT_EXECUTION_FAILURE, "cm: 'cm fix' exited with code 1"
+            ),
+            "cm",
+        ),
+        (
+            "timeout-failure",
+            DispatchResult(
+                EXIT_EXECUTION_FAILURE, "timeout: 'cm fix' timed out"
+            ),
+            "timeout",
+        ),
+        (
+            "runner-failure",
+            DispatchResult(
+                EXIT_EXECUTION_FAILURE,
+                "runner: repository has uncommitted changes",
+            ),
+            "runner",
+        ),
+        (
+            "blank-error-fails-closed",
+            DispatchResult(EXIT_EXECUTION_FAILURE, "   "),
+            "runner",
+        ),
+    )
+    for label, dispatch_res, expected_source in cases:
+      with self.subTest(case=label):
+        task_id = f"fix-{label}"
+        self.cache.put_manifest(
+            task_id,
+            RunManifest(
+                command="fix",
+                task_id=task_id,
+                finding_key=finding_key,
+                extra_args=("--no-init",),
+            ),
+        )
+        with mock.patch.object(
+            fix, "run_with_result", return_value=dispatch_res
+        ):
+          rc = worker.run_task(task_id)
+        self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+        receipt = self.cache.get_receipt(task_id)
+        self.assertEqual(receipt.status, "FAILURE")
+        self.assertEqual(receipt.exit_code, EXIT_EXECUTION_FAILURE)
+        if expected_source is None:
+          self.assertIsNone(receipt.error)
+        else:
+          self.assertIsNotNone(receipt.error)
+          self.assertEqual(extract_error_source(receipt.error), expected_source)
+          self.assertNotIn("\n", receipt.error or "")
+
+    # Auto-init failure before fix propagates init's source tag directly.
+    self.cache.put_manifest(
+        "fix-init-timeout",
+        RunManifest(
+            command="fix", task_id="fix-init-timeout", finding_key=finding_key
+        ),
+    )
+    with (
+        mock.patch.object(
+            init,
+            "run_with_result",
+            return_value=DispatchResult(
+                EXIT_EXECUTION_FAILURE, "timeout: 'cm init --verify' timed out"
+            ),
+        ),
+        mock.patch.object(fix, "run_with_result") as mock_fix,
+    ):
+      rc = worker.run_task("fix-init-timeout")
+    mock_fix.assert_not_called()
+    self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+    init_receipt = self.cache.get_receipt("fix-init-timeout")
+    self.assertEqual(init_receipt.error, "timeout: 'cm init --verify' timed out")
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  def test_non_fix_exit_3_usage_and_unexpected_exit_codes_fail_closed(self):
+    sarif_file = self.tmp_path / "finding-001.sarif"
+    sarif_file.write_text(
+        '{"version": "2.1.0", "runs": [{"results": [{"ruleId": "R1"}]}]}',
+        encoding="utf-8",
+    )
+    finding_key = self.cache.put_finding("finding-001", sarif_file)
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+
+    # 1. find-diff exit 3 with explicit error vs None (fail-closed runner:).
+    for label, dispatch_res, expected_source, expected_rc in (
+        (
+            "find-cm-err",
+            DispatchResult(
+                EXIT_EXECUTION_FAILURE, "cm: 'cm find --diff' exited with code 1"
+            ),
+            "cm",
+            EXIT_EXECUTION_FAILURE,
+        ),
+        (
+            "find-none-fail-closed",
+            DispatchResult(EXIT_EXECUTION_FAILURE, None),
+            "runner",
+            EXIT_EXECUTION_FAILURE,
+        ),
+        (
+            "find-usage-explicit",
+            DispatchResult(
+                EXIT_USAGE_ERROR, "runner: --base must be a non-empty Git reference"
+            ),
+            "runner",
+            EXIT_USAGE_ERROR,
+        ),
+        (
+            "find-usage-fallback",
+            DispatchResult(EXIT_USAGE_ERROR, None),
+            "runner",
+            EXIT_USAGE_ERROR,
+        ),
+        (
+            "find-unexpected-rc",
+            DispatchResult(42, None),
+            "runner",
+            EXIT_EXECUTION_FAILURE,
+        ),
+        (
+            "find-unexpected-rc-with-error",
+            DispatchResult(42, "cm: unexpected failure"),
+            "cm",
+            EXIT_EXECUTION_FAILURE,
+        ),
+    ):
+      with self.subTest(case=label):
+        self.cache.put_manifest(
+            label,
+            RunManifest(
+                command="find-diff",
+                task_id=label,
+                base_ref="origin/main",
+                extra_args=("--no-init",),
+            ),
+        )
+        with mock.patch.object(
+            find_diff, "run_with_result", return_value=dispatch_res
+        ):
+          rc = worker.run_task(label)
+        self.assertEqual(rc, expected_rc)
+        receipt = self.cache.get_receipt(label)
+        self.assertEqual(receipt.status, "FAILURE")
+        self.assertEqual(receipt.exit_code, expected_rc)
+        self.assertIsNotNone(receipt.error)
+        self.assertEqual(extract_error_source(receipt.error), expected_source)
+        self.assertNotIn("\n", receipt.error or "")
+
+    # 2. verify exit 3 with explicit error and None (fail-closed runner:).
+    for label, dispatch_res, expected_source in (
+        (
+            "verify-timeout",
+            DispatchResult(
+                EXIT_EXECUTION_FAILURE, "timeout: 'cm verify' timed out"
+            ),
+            "timeout",
+        ),
+        (
+            "verify-none-fail-closed",
+            DispatchResult(EXIT_EXECUTION_FAILURE, None),
+            "runner",
+        ),
+    ):
+      with self.subTest(case=label):
+        self.cache.put_manifest(
+            label,
+            RunManifest(
+                command="verify",
+                task_id=label,
+                finding_key=finding_key,
+                extra_args=("--no-init",),
+            ),
+        )
+        with mock.patch.object(
+            verify, "run_with_result", return_value=dispatch_res
+        ):
+          rc = worker.run_task(label)
+        self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+        receipt = self.cache.get_receipt(label)
+        self.assertEqual(receipt.status, "FAILURE")
+        self.assertEqual(receipt.exit_code, EXIT_EXECUTION_FAILURE)
+        self.assertIsNotNone(receipt.error)
+        self.assertEqual(extract_error_source(receipt.error), expected_source)
+        self.assertNotIn("\n", receipt.error or "")
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0003
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  def test_transit_and_runner_staging_errors_and_upload_failures(self):
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+
+    # Staging validation errors split into transit (exit 2) vs runner (exit 2).
+    staging_cases = (
+        (
+            "transit-not-found",
+            ArtifactNotFoundError("missing manifest\nline 2"),
+            EXIT_USAGE_ERROR,
+            "transit",
+        ),
+        (
+            "transit-integrity",
+            ArtifactIntegrityError("bad json\r\ndetail"),
+            EXIT_USAGE_ERROR,
+            "transit",
+        ),
+        (
+            "transit-invalid-key",
+            InvalidCacheKeyError("bad key"),
+            EXIT_USAGE_ERROR,
+            "transit",
+        ),
+        (
+            "runner-validation",
+            ValidationError("bad manifest field\nline 2"),
+            EXIT_USAGE_ERROR,
+            "runner",
+        ),
+        (
+            "runner-value-error",
+            ValueError("bad value"),
+            EXIT_USAGE_ERROR,
+            "runner",
+        ),
+        (
+            "runner-tar-error",
+            tarfile.TarError("corrupt tar"),
+            EXIT_USAGE_ERROR,
+            "runner",
+        ),
+        (
+            "transit-config-err",
+            CacheConfigurationError("missing credentials"),
+            EXIT_EXECUTION_FAILURE,
+            "transit",
+        ),
+        (
+            "transit-perm-err",
+            CachePermissionError("403 forbidden"),
+            EXIT_EXECUTION_FAILURE,
+            "transit",
+        ),
+        (
+            "transit-transient-err",
+            CacheTransientError("503 unavailable"),
+            EXIT_EXECUTION_FAILURE,
+            "transit",
+        ),
+        (
+            "runner-os-error",
+            OSError("disk full\ndetail"),
+            EXIT_EXECUTION_FAILURE,
+            "runner",
+        ),
+    )
+    for label, exc, expected_rc, expected_source in staging_cases:
+      with self.subTest(case=label):
+        with mock.patch.object(self.cache, "get_manifest", side_effect=exc):
+          rc = worker.run_task(label)
+        self.assertEqual(rc, expected_rc)
+        receipt = self.cache.get_receipt(label)
+        self.assertEqual(receipt.status, "FAILURE")
+        self.assertEqual(receipt.exit_code, expected_rc)
+        self.assertIsNotNone(receipt.error)
+        self.assertEqual(extract_error_source(receipt.error), expected_source)
+        self.assertNotIn("\n", receipt.error or "")
+        self.assertNotIn("\r", receipt.error or "")
+
+    # Step 4 output upload failure: ArtifactCacheError -> transit:, OSError -> runner:.
+    for label, upload_exc, expected_source in (
+        (
+            "upload-transit",
+            CacheTransientError("503 during upload\nretry exhausted"),
+            "transit",
+        ),
+        (
+            "upload-oserror",
+            OSError("local read failure\nline 2"),
+            "runner",
+        ),
+    ):
+      with self.subTest(case=label):
+        self.cache.put_manifest(
+            label, RunManifest(command="init", task_id=label)
+        )
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "stderr", stderr_buf),
+            mock.patch.object(
+                init,
+                "run_with_result",
+                return_value=DispatchResult(EXIT_OK, None),
+            ),
+            mock.patch.object(
+                worker, "_upload_outputs", side_effect=upload_exc
+            ),
+        ):
+          rc = worker.run_task(label)
+        self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+        receipt = self.cache.get_receipt(label)
+        self.assertEqual(receipt.status, "FAILURE")
+        self.assertEqual(receipt.exit_code, EXIT_EXECUTION_FAILURE)
+        self.assertEqual(extract_error_source(receipt.error), expected_source)
+        self.assertIn("Output artifact upload failed:", receipt.error or "")
+        self.assertNotIn("\n", receipt.error or "")
+        self.assertIn("=== [FALLBACK LOG SPILL:", stderr_buf.getvalue())
+
+    # Clean fix no-fix whose runner.log upload fails becomes a transit: error.
+    sarif_file = self.tmp_path / "finding-upload.sarif"
+    sarif_file.write_text(
+        '{"version": "2.1.0", "runs": [{"results": [{"ruleId": "R1"}]}]}',
+        encoding="utf-8",
+    )
+    finding_key = self.cache.put_finding("finding-upload", sarif_file)
+    self.cache.put_manifest(
+        "fix-upload-fail",
+        RunManifest(
+            command="fix",
+            task_id="fix-upload-fail",
+            finding_key=finding_key,
+            extra_args=("--no-init",),
+        ),
+    )
+    stderr_buf = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", stderr_buf),
+        mock.patch.object(
+            fix,
+            "run_with_result",
+            return_value=DispatchResult(EXIT_EXECUTION_FAILURE, None),
+        ),
+        mock.patch.object(
+            worker,
+            "_upload_outputs",
+            side_effect=CacheTransientError("503 on log upload"),
+        ),
+    ):
+      rc = worker.run_task("fix-upload-fail")
+    self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+    upload_fail_receipt = self.cache.get_receipt("fix-upload-fail")
+    self.assertEqual(extract_error_source(upload_fail_receipt.error), "transit")
+    self.assertIn("Output artifact upload failed:", upload_fail_receipt.error or "")
+
+    # Upload failure after a classified command failure preserves the primary
+    # cm: error rather than overwriting it with transit:.
+    self.cache.put_manifest(
+        "fix-cm-then-upload-fail",
+        RunManifest(
+            command="fix",
+            task_id="fix-cm-then-upload-fail",
+            finding_key=finding_key,
+            extra_args=("--no-init",),
+        ),
+    )
+    stderr_buf = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", stderr_buf),
+        mock.patch.object(
+            fix,
+            "run_with_result",
+            return_value=DispatchResult(
+                EXIT_EXECUTION_FAILURE, "cm: 'cm fix' exited with code 1"
+            ),
+        ),
+        mock.patch.object(
+            worker,
+            "_upload_outputs",
+            side_effect=CacheTransientError("503 on log upload"),
+        ),
+    ):
+      rc = worker.run_task("fix-cm-then-upload-fail")
+    self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+    preserved_receipt = self.cache.get_receipt("fix-cm-then-upload-fail")
+    self.assertEqual(
+        preserved_receipt.error, "cm: 'cm fix' exited with code 1"
+    )
+    self.assertIn("=== [FALLBACK LOG SPILL:", stderr_buf.getvalue())
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  def test_receipt_error_single_line_and_length_bounded_guarantee(self):
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    self.cache.put_manifest(
+        "multiline-err",
+        RunManifest(
+            command="find-diff",
+            task_id="multiline-err",
+            base_ref="origin/main",
+            extra_args=("--no-init",),
+        ),
+    )
+    noisy_error = "cm: line 1\nline 2\r\n" + ("x" * 700)
+    with mock.patch.object(
+        find_diff,
+        "run_with_result",
+        return_value=DispatchResult(EXIT_EXECUTION_FAILURE, noisy_error),
+    ):
+      rc = worker.run_task("multiline-err")
+    self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+    receipt = self.cache.get_receipt("multiline-err")
+    self.assertIsNotNone(receipt.error)
+    assert receipt.error is not None
+    self.assertEqual(extract_error_source(receipt.error), "cm")
+    self.assertNotIn("\n", receipt.error)
+    self.assertNotIn("\r", receipt.error)
+    self.assertLessEqual(len(receipt.error), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertTrue(receipt.error.endswith("..."))
+
+    # Unprefixed multi-line dispatch error falls back to single-line runner:.
+    self.cache.put_manifest(
+        "unprefixed-err",
+        RunManifest(
+            command="find-diff",
+            task_id="unprefixed-err",
+            base_ref="origin/main",
+            extra_args=("--no-init",),
+        ),
+    )
+    with mock.patch.object(
+        find_diff,
+        "run_with_result",
+        return_value=DispatchResult(
+            EXIT_EXECUTION_FAILURE, "unprefixed failure\nsecond line"
+        ),
+    ):
+      rc = worker.run_task("unprefixed-err")
+    self.assertEqual(rc, EXIT_EXECUTION_FAILURE)
+    unprefixed_receipt = self.cache.get_receipt("unprefixed-err")
+    self.assertEqual(
+        unprefixed_receipt.error, "runner: unprefixed failure second line"
+    )
 
 
 if __name__ == "__main__":

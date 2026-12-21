@@ -64,10 +64,13 @@ from codemender.cm import CmAdapter
 from codemender.log_format import (
     apply_log_level,
     configure_handler,
+    extract_error_source,
+    format_source_error,
     restore_log_levels,
     snapshot_log_levels,
     task_log_context,
 )
+from codemender.runner import DispatchResult
 from codemender.runner import __main__ as runner_cli
 from codemender.runner import exit_codes
 from launcher import cache
@@ -86,14 +89,28 @@ _ARTIFACT_ROLES = {
     ".md": "report",
     ".diff": "patch",
 }
-_VALIDATION_ERRORS = (
+_TRANSIT_VALIDATION_ERRORS = (
     cache.ArtifactNotFoundError,
     cache.ArtifactIntegrityError,
     cache.InvalidCacheKeyError,
+)
+_RUNNER_VALIDATION_ERRORS = (
     validators.ValidationError,
     ValueError,
     tarfile.TarError,
 )
+
+
+def _normalize_dispatch_error(
+    error: str | None, fallback_message: str
+) -> str:
+  """Ensures a single-line, canonical `<source>: <summary>` error string."""
+  if error is None or not error.strip():
+    return format_source_error("runner", fallback_message)
+  source = extract_error_source(error)
+  if source is not None:
+    return format_source_error(source, error)
+  return format_source_error("runner", error)
 
 
 class _PreemptionSignal(Exception):
@@ -212,8 +229,8 @@ class Worker:
 
     Stages the task manifest, repository archive, and optional finding SARIF
     from `ArtifactCache` to execute the command via
-    `codemender.runner.__main__.dispatch`, then uploads all output artifacts and
-    the terminal `ExecutionReceipt` back to `ArtifactCache`.
+    `codemender.runner.__main__.dispatch_with_result`, then uploads all output
+    artifacts and the terminal `ExecutionReceipt` back to `ArtifactCache`.
 
     Args:
       task_id: Logical task identifier to execute.
@@ -302,30 +319,75 @@ class Worker:
     try:
       manifest, staged_finding = self._prepare_workspace(task_id, workspace)
       command_name = manifest.command
-      runner_rc = self._run_codemender(manifest, workspace, staged_finding)
-      if runner_rc in (exit_codes.OK, exit_codes.FAILED):
-        return command_name, runner_rc, None
-      if runner_rc == exit_codes.USAGE:
-        err = f"codemender {command_name} failed with usage error (exit 2)."
-        return command_name, exit_codes.USAGE, err
-      err = f"codemender {command_name} exited with code {runner_rc}."
-      return command_name, exit_codes.FAILED, err
+      res = self._run_codemender(manifest, workspace, staged_finding)
+      if res.exit_code == exit_codes.OK:
+        return command_name, exit_codes.OK, None
+      if res.exit_code == exit_codes.FAILED:
+        if command_name == "fix" and res.error is None:
+          return command_name, exit_codes.FAILED, None
+        return (
+            command_name,
+            exit_codes.FAILED,
+            _normalize_dispatch_error(
+                res.error,
+                f"codemender {command_name} exited with code"
+                f" {exit_codes.FAILED}",
+            ),
+        )
+      if res.exit_code == exit_codes.USAGE:
+        return (
+            command_name,
+            exit_codes.USAGE,
+            _normalize_dispatch_error(
+                res.error,
+                f"codemender {command_name} failed with usage error (exit"
+                f" {exit_codes.USAGE})",
+            ),
+        )
+      return (
+          command_name,
+          exit_codes.FAILED,
+          _normalize_dispatch_error(
+              res.error,
+              f"codemender {command_name} exited with code {res.exit_code}",
+          ),
+      )
     except _PreemptionSignal as sig_exc:
       self._append_log(log_path, f"{sig_exc}\n")
-      return command_name, sig_exc.exit_code, str(sig_exc)
-    except _VALIDATION_ERRORS as val_exc:
+      return (
+          command_name,
+          sig_exc.exit_code,
+          format_source_error("runner", str(sig_exc)),
+      )
+    except _TRANSIT_VALIDATION_ERRORS as val_exc:
       msg = str(val_exc) or type(val_exc).__name__
       self._append_log(log_path, f"Validation error: {msg}\n")
-      return command_name, exit_codes.USAGE, msg
-    except (cache.ArtifactCacheError, OSError) as infra_exc:
+      return command_name, exit_codes.USAGE, format_source_error("transit", msg)
+    except _RUNNER_VALIDATION_ERRORS as val_exc:
+      msg = str(val_exc) or type(val_exc).__name__
+      self._append_log(log_path, f"Validation error: {msg}\n")
+      return command_name, exit_codes.USAGE, format_source_error("runner", msg)
+    except cache.ArtifactCacheError as infra_exc:
       msg = str(infra_exc) or type(infra_exc).__name__
       self._append_log(log_path, f"Execution error: {msg}\n")
-      return command_name, exit_codes.FAILED, msg
+      return (
+          command_name,
+          exit_codes.FAILED,
+          format_source_error("transit", msg),
+      )
+    except OSError as infra_exc:
+      msg = str(infra_exc) or type(infra_exc).__name__
+      self._append_log(log_path, f"Execution error: {msg}\n")
+      return (
+          command_name,
+          exit_codes.FAILED,
+          format_source_error("runner", msg),
+      )
 
   def _run_codemender(
       self, manifest: cache.RunManifest, workspace: Path, finding: Path | None
-  ) -> int:
-    """Executes the manifest's `codemender` command via shared `dispatch`.
+  ) -> DispatchResult:
+    """Executes the manifest's `codemender` command via `dispatch_with_result`.
 
     Args:
       manifest: Validated task manifest from `ArtifactCache`.
@@ -333,11 +395,12 @@ class Worker:
       finding: Optional staged SARIF finding path for `fix` or `verify`.
 
     Returns:
-      Process exit code returned by `codemender.runner.__main__.dispatch`.
+      `DispatchResult` returned by
+      `codemender.runner.__main__.dispatch_with_result`.
     """
     out_dir = workspace / "out"
     with self._capture_runner_log(out_dir / _RUNNER_LOG, manifest.log_level):
-      return runner_cli.dispatch(
+      return runner_cli.dispatch_with_result(
           manifest.command,
           self._resolve_adapter(),
           repo=workspace / "repo",
@@ -422,9 +485,17 @@ class Worker:
     artifacts, finding_count, upload_failures = {}, 0, []
     try:
       artifacts, finding_count = self._upload_outputs(task_id, out_dir)
-    except (cache.ArtifactCacheError, OSError) as exc:
+    except cache.ArtifactCacheError as exc:
       exit_code = exit_code or exit_codes.FAILED
-      error_message = error_message or f"Output artifact upload failed: {exc}"
+      error_message = error_message or format_source_error(
+          "transit", f"Output artifact upload failed: {exc}"
+      )
+      upload_failures.append(str(exc))
+    except OSError as exc:
+      exit_code = exit_code or exit_codes.FAILED
+      error_message = error_message or format_source_error(
+          "runner", f"Output artifact upload failed: {exc}"
+      )
       upload_failures.append(str(exc))
     try:
       receipt = cache.ExecutionReceipt(
