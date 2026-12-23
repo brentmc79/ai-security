@@ -39,7 +39,6 @@ import unittest
 from unittest.mock import patch
 
 from artifactstore.testing import InMemoryArtifactStore
-import attrs
 from codemender.cm import CmAdapter, CmResult, TokenUsage
 from codemender.log_format import extract_error_source
 from launcher.base import Launcher
@@ -104,13 +103,6 @@ def _init_git_repo(repo_dir: Path) -> tuple[str, str]:
   _git("commit", "-m", "head commit")
   head_sha = _git("rev-parse", "HEAD")
   return base_sha, head_sha
-
-
-@attrs.define(frozen=True)
-class _TelemetryReceipt(ExecutionReceipt):
-  """Forward-compatible receipt carrying an optional Telemetry `error_code`."""
-
-  error_code: str | None = None
 
 
 class _FakeCmAdapter(CmAdapter):
@@ -726,69 +718,6 @@ class TestMixedVersionWorkerLauncherWorkflowMatrix(unittest.TestCase):
         )
         if expected_source == "cm":
           self.assertIn("RAW_CM_VERIFY_STDERR_SECRET", stderr_buf.getvalue())
-
-  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
-  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0006
-  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
-  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
-  def test_telemetry_error_code_receipt_fails_closed_through_workflow(
-      self,
-  ) -> None:
-    """Telemetry-style `error_code` on exit 3 -> `CELL_FAILED` + tail spill."""
-    sarif = make_sarif([
-        {"path": "src/app.py", "line": 4, "fingerprint": "fp_telemetry"}
-    ])
-    cache = LocalArtifactCache(self.root / "telemetry_cache")
-    telemetry_receipt = _TelemetryReceipt(
-        status="FAILURE",
-        exit_code=3,
-        command="fix",
-        task_id="fix-finding-001",
-        started_at="2026-01-01T00:00:00Z",
-        completed_at="2026-01-01T00:00:05Z",
-        duration_seconds=5.0,
-        artifacts={"log": "tasks/fix-finding-001/output/runner.log"},
-        error=None,
-        error_code="CM_TIMEOUT",
-    )
-
-    def _dispatch(
-        task_id: str, target_cache: LocalArtifactCache, work_dir: Path
-    ) -> int:
-      if task_id == "find":
-        return self._run_worker_with_mode(
-            task_id, target_cache, work_dir, find_sarif=sarif
-        )
-      target_cache.put_bytes(
-          f"tasks/{task_id}/output/runner.log",
-          b"TELEMETRY_ERROR_CODE_TAIL_LINE\n",
-      )
-      return 3
-
-    orig_get_receipt = cache.get_receipt
-
-    def _get_receipt(task_id: str) -> ExecutionReceipt:
-      if task_id == "fix-finding-001":
-        return telemetry_receipt
-      return orig_get_receipt(task_id)
-
-    host = InMemoryRepoHost(change_context=self.change_ctx)
-    launcher = _InProcessWorkerLauncher(
-        cache, self.root / "telemetry_work", _dispatch
-    )
-    stderr_buf = io.StringIO()
-    with (
-        patch.object(cache, "get_receipt", side_effect=_get_receipt),
-        patch("sys.stderr", stderr_buf),
-    ):
-      outcome = Workflow(host, launcher, self.config).run_find()
-
-    self.assertEqual(outcome.status, FindStatus.ACTIONABLE)
-    self.assertEqual(
-        summary_cell(host.current_summary or "", "fp_telemetry"), CELL_FAILED
-    )
-    self.assertIn("=== [runner.log tail: fix-finding-001", stderr_buf.getvalue())
-    self.assertIn("TELEMETRY_ERROR_CODE_TAIL_LINE", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

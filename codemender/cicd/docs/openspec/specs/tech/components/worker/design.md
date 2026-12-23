@@ -580,9 +580,8 @@ executed by `make test`:
      classified failures), and cleans `work_dir`.
    - In `packages/launcher/src/launcher/test_cm_worker_e2e.py`, verify real
      subprocess `cm-worker` + `Launcher` end-to-end behavior across clean `fix`
-     `no_fix` vs. non-clean `fix`/`find-diff`/`verify` exit-3 failures,
-     older-worker `exit_code=3, error=None` receipts, and forward-compatible
-     `error_code` receipts.
+     `no_fix` vs. non-clean `fix`/`find-diff`/`verify` exit-3 failures and
+     older-worker `exit_code=3, error=None` receipts.
 6. **Preemption Signal (`SIGTERM` / `SIGINT`) & Fallback Log Spill Tests:**
    - Run `Worker.run_task` with a slow mocked command handler, send `SIGTERM` /
      `SIGINT`, and verify task interruption and `receipt.json` publication with

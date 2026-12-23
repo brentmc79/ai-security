@@ -51,7 +51,6 @@ import time
 import unittest
 from unittest import mock
 
-import attrs
 from codemender.log_format import extract_error_source
 from launcher.base import Launcher
 from launcher.base import LauncherError
@@ -311,13 +310,6 @@ class _SubprocessHostLauncher(Launcher):
           f"cm-worker violated zero-stdout purity for {task_id}: {proc.stdout!r}"
       )
     return proc.returncode
-
-
-@attrs.define(frozen=True)
-class _TelemetryExecutionReceipt(ExecutionReceipt):
-  """Forward-compatible receipt carrying an optional Telemetry `error_code`."""
-
-  error_code: str | None = None
 
 
 class TestCmWorkerE2E(unittest.TestCase):
@@ -878,9 +870,7 @@ class TestCmWorkerE2E(unittest.TestCase):
     self.assertEqual(no_fix_outcome.receipt.exit_code, 3)
     self.assertIsNone(no_fix_outcome.receipt.error)
     self.assertEqual(no_fix_outcome.error, "")
-    self.assertTrue(
-        is_clean_no_fix_receipt(no_fix_outcome.receipt, command="fix")
-    )
+    self.assertTrue(is_clean_no_fix_receipt(no_fix_outcome.receipt))
     self.assertNotIn("=== [runner.log tail:", stderr_buf.getvalue())
 
     # 2. Non-clean `fix` exit 3 (cm fix error): receipt.error has cm: prefix,
@@ -905,9 +895,7 @@ class TestCmWorkerE2E(unittest.TestCase):
     self.assertEqual(fix_err_outcome.error, fix_err_outcome.receipt.error)
     self.assertNotIn("\n", fix_err_outcome.error)
     self.assertNotIn("RAW_CM_FIX_STDERR_LINE_1", fix_err_outcome.error)
-    self.assertFalse(
-        is_clean_no_fix_receipt(fix_err_outcome.receipt, command="fix")
-    )
+    self.assertFalse(is_clean_no_fix_receipt(fix_err_outcome.receipt))
     spilled = stderr_buf.getvalue()
     self.assertIn("=== [runner.log tail: fix-finding-001", spilled)
     self.assertIn("RAW_CM_FIX_STDERR_LINE_1", spilled)
@@ -937,7 +925,7 @@ class TestCmWorkerE2E(unittest.TestCase):
     self.assertEqual(empty_diff_outcome.error, empty_diff_outcome.receipt.error)
     self.assertIn("=== [runner.log tail: fix-finding-001", stderr_buf.getvalue())
 
-    # 4. Non-clean `find-diff` exit 3: LauncherError carries error_source="cm",
+    # 4. Non-clean `find-diff` exit 3: LauncherError carries leading `cm:` tag,
     # omits raw cm stderr from LauncherError, and spills runner.log tail.
     env_find_err = self._build_worker_env()
     env_find_err["FAKE_CM_FIND_MODE"] = "error"
@@ -953,7 +941,7 @@ class TestCmWorkerE2E(unittest.TestCase):
         self.assertRaises(LauncherError) as exc_ctx,
     ):
       launcher_find_err.find(repo_dir, base_ref="main")
-    self.assertEqual(exc_ctx.exception.error_source, "cm")
+    self.assertEqual(extract_error_source(str(exc_ctx.exception)), "cm")
     self.assertIn("cm:", str(exc_ctx.exception))
     self.assertNotIn("RAW_FIND_STDERR_LINE_1", str(exc_ctx.exception))
     self.assertIn("=== [runner.log tail: find", stderr_buf.getvalue())
@@ -989,10 +977,10 @@ class TestCmWorkerE2E(unittest.TestCase):
   # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
   # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
   # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
-  def test_e2e_older_worker_and_telemetry_error_code_compatibility(
+  def test_e2e_older_worker_compatibility(
       self,
   ) -> None:
-    """Verifies Launcher compatibility with older Worker receipts and Telemetry error_code."""
+    """Verifies Launcher compatibility with older Worker receipts (`error=None`)."""
     repo_dir = self._setup_git_repository()
     self._create_and_stage_repo_archive(repo_dir)
     self._stage_single_finding("finding-001")
@@ -1058,46 +1046,10 @@ class TestCmWorkerE2E(unittest.TestCase):
         self.assertRaises(LauncherError) as exc_ctx,
     ):
       legacy_find_launcher.find(repo_dir, base_ref="main")
-    self.assertIsNone(exc_ctx.exception.error_source)
+    self.assertIsNone(extract_error_source(str(exc_ctx.exception)))
     self.assertNotIn("OLDER_WORKER_RAW_FIND_LOG_SECRET", str(exc_ctx.exception))
     self.assertIn("no error details recorded in receipt", str(exc_ctx.exception))
     self.assertIn("OLDER_WORKER_RAW_FIND_LOG_SECRET", stderr_buf.getvalue())
-
-    # 3. Telemetry-style receipt with exit_code=3, error=None, error_code="CM_TIMEOUT":
-    # NOT treated as clean no-fix; Launcher spills runner.log tail.
-    self.cache.put_bytes(
-        "tasks/fix-finding-001/output/runner.log",
-        b"TELEMETRY_TIMEOUT_LOG_LINE\n",
-    )
-    telemetry_receipt = _TelemetryExecutionReceipt(
-        status="FAILURE",
-        exit_code=3,
-        command="fix",
-        task_id="fix-finding-001",
-        started_at="2026-01-01T00:00:00Z",
-        completed_at="2026-01-01T00:00:05Z",
-        duration_seconds=5.0,
-        artifacts={"log": "tasks/fix-finding-001/output/runner.log"},
-        error=None,
-        error_code="CM_TIMEOUT",
-    )
-    self.assertFalse(
-        is_clean_no_fix_receipt(telemetry_receipt, command="fix")
-    )
-    telemetry_launcher = _SimulatedHostLauncher(
-        cache=self.cache, simulated_exit_code=3
-    )
-    stderr_buf = io.StringIO()
-    with (
-        mock.patch.object(sys, "stderr", stderr_buf),
-        mock.patch.object(
-            self.cache, "get_receipt", return_value=telemetry_receipt
-        ),
-    ):
-      returned = telemetry_launcher.run_worker("fix-finding-001")
-    self.assertIs(returned, telemetry_receipt)
-    self.assertIn("=== [runner.log tail: fix-finding-001", stderr_buf.getvalue())
-    self.assertIn("TELEMETRY_TIMEOUT_LOG_LINE", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
