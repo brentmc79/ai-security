@@ -487,14 +487,37 @@ class TestCmGitLabCliEntrypoint(_IsolatedEnvironTestCase):
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
   def test_error_messages_stay_visible_and_actionable(self) -> None:
+    with self.assertRaises(runner.GitLabConfigError) as cfg_err:
+      runner.GitLabRunnerConfig.from_env({})
+    self.assertEqual(len(cfg_err.exception.errors), len(_REQUIRED_KEYS))
+    for key in _REQUIRED_KEYS:
+      self.assertTrue(
+          any(key in item for item in cfg_err.exception.errors),
+          f"Missing {key} in {cfg_err.exception.errors!r}",
+      )
+
     _, _, multi_err = _run_cli(["find"], {})
-    self.assertIn("\n  - ", multi_err)
+    err_lines = [ln for ln in multi_err.splitlines() if ln]
+    self.assertEqual(len(err_lines), len(_REQUIRED_KEYS))
     self.assertIn("id_tokens", multi_err)
-    self.assertRegex(
-        multi_err,
-        r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
-        r"\[ERROR\] repohost\.gitlab cm-gitlab configuration error:",
+    for line in err_lines:
+      self.assertRegex(
+          line,
+          r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+          r"\[ERROR\] repohost\.gitlab cm-gitlab configuration error: ",
+      )
+
+    poisoned_code, _, poisoned_err = _run_cli(
+        ["find"],
+        _valid_env(CODEMENDER_LOG_LEVEL="bad\n::error::inj\n##[error]x"),
     )
+    self.assertEqual(poisoned_code, 1)
+    poisoned_lines = [ln for ln in poisoned_err.splitlines() if ln]
+    self.assertEqual(len(poisoned_lines), 1)
+    self.assertNotIn("::error::inj", poisoned_err)
+    self.assertNotIn("##[error]", poisoned_err)
+    self.assertIn(": :error: :inj", poisoned_lines[0])
+    self.assertIn("# #[error]x", poisoned_lines[0])
 
     crit_no_gl = _valid_env(CODEMENDER_LOG_LEVEL="critical")
     self.assertEqual(

@@ -190,8 +190,8 @@ over default configuration values ([Timeouts REQ-0002](../timeouts/spec.md#req-0
    `log_level` (without passing extra flags to upstream `cm`).
 3. **Dispatch Worker**: Run task `"find"` via `run_worker("find", timeout_seconds=timeout_seconds)` to obtain `receipt`.
 4. **Evaluate Receipt**: Check `receipt.status` and `receipt.exit_code`.
-   - If `receipt.exit_code != 0` or `receipt.status != "SUCCESS"`, `find` MUST raise
-     `LauncherError` containing failure details and captured worker diagnostics.
+   - If `receipt.exit_code != 0` or `receipt.status != "SUCCESS"`, `find` MUST NOT embed raw `runner.log` contents in `LauncherError`.
+   - Instead, `find` MUST raise `LauncherError` carrying a single-line sanitized diagnostic summary derived from `receipt.error` (preserving any recognized canonical leading `<source>:` tag—`cm`, `runner`, `timeout`, or `transit`—at the start of the `LauncherError` message) or a static fallback pointing operators to CI logs or `cm-logs/` when `receipt.error` is absent.
 5. **Process Scan Outputs**:
    - Read `tasks/find/output/report.sarif` from the injected cache.
    - If `report.sarif` exceeds the maximum allowed artifact size (10 MB), `find` MUST raise
@@ -211,6 +211,12 @@ over default configuration values ([Timeouts REQ-0002](../timeouts/spec.md#req-0
 - **THEN** `launcher.find()` returns a `FindOutcome` with `len(finding_ids) == 2`
 - **AND** `findings/finding-001.sarif` and `findings/finding-002.sarif` are staged in the cache
 - **AND** `shared/scan-meta.json` is stored in the cache.
+
+#### Scenario: Failed `find` Omits Raw `runner.log` and Preserves Leading Source Prefix
+- **GIVEN** a `find` worker task that exits with code `3` and a failure receipt while `tasks/find/output/runner.log` contains multi-line tool output
+- **WHEN** `launcher.find(repo_dir, base_ref="origin/main")` is invoked
+- **THEN** `find` MUST raise `LauncherError` without embedding raw `runner.log` contents
+- **AND** the raised `LauncherError` message MUST preserve the recognized canonical leading `<source>:` prefix from `receipt.error` when present, or emit a static fallback directing operators to CI logs or `cm-logs/` when `receipt.error` is `None`.
 
 ---
 
@@ -254,7 +260,8 @@ For each selected finding ID (`finding_id`):
 4. As each worker completes, read `tasks/{task_id}/output/receipt.json`,
    `tasks/{task_id}/output/runner.log`, and `tasks/{task_id}/output/{finding_id}.diff`
    (if present).
-5. Yield `FixOutcome(finding_id=finding_id, diff=diff_text, receipt=receipt, log=log_text, error=receipt.error or "")`.
+5. Yield `FixOutcome(finding_id=finding_id, diff=diff_text, receipt=receipt, log=log_text, error=...)`, deriving `error` from `receipt.error` (or the parallel task failure error when no worker receipt was produced) and defaulting to `""`.
+   A `fix` exit-`3` outcome MUST be treated as a clean no-fix (`error == ""`) ONLY when `receipt.error` is `None`. Whenever an exit-`3` `fix` receipt carries a non-empty `receipt.error`, `fix` MUST preserve `receipt.error` on the yielded `FixOutcome`.
 
 #### Scenario: Deterministic Shard Slicing in GitLab CI
 - **GIVEN** a scan with 3 findings: `["finding-001", "finding-002", "finding-003"]`
@@ -330,12 +337,20 @@ accepting `(tasks: Sequence[ParallelTask], max_workers: int = 4) -> Iterator[Par
    (e.g., `GeneratorExit`, `KeyboardInterrupt`, `SIGTERM`, unhandled exception),
    `run_parallel` MUST invoke `stop()` unconditionally before
    shutting down worker execution resources.
+5. Fail-closed exit-`3` error preservation: `run_parallel` MUST yield an empty `error` (`""`) on an exit-`3` task ONLY when the task is a `fix` task with a present `receipt` whose `receipt.error` is `None`. When `receipt` is `None`, the task is not a `fix` task, or `receipt.error` is non-empty, `run_parallel` MUST fail closed and preserve the failure error on the yielded `ParallelResult`.
+6. Sanitized unexpected-task failure logging: If an unexpected exception escapes a worker task, `run_parallel` MUST log the failure as a single-line sanitized error record (with traceback detail emitted ONLY at `DEBUG` per [RepoHost REQ-0013](../repohost/spec.md#req-0013)) and MUST yield a `ParallelResult` whose `error` carries the `runner:` source prefix.
 
 #### Scenario: Bounded Parallel Execution Yields in Completion Order
 - **GIVEN** 3 tasks submitted to `run_parallel(tasks, max_workers=2)`
 - **WHEN** Task B finishes before Task A
 - **THEN** Task B is yielded first
 - **AND** never exceeds 2 active workers concurrently.
+
+#### Scenario: `run_parallel` Fails Closed on Non-Clean Exit-3 Outcomes
+- **GIVEN** tasks submitted to `run_parallel` that exit with code `3`
+- **WHEN** a `fix` task yields a receipt with a non-empty `receipt.error`, a non-`fix` task fails with exit code `3`, or a task fails without a receipt
+- **THEN** `run_parallel` MUST preserve the failure error on the yielded `ParallelResult` rather than clearing it to `""`
+- **AND** `run_parallel` MUST yield `error == ""` on exit code `3` only for a `fix` task whose receipt has `receipt.error is None`.
 
 ---
 
@@ -363,22 +378,38 @@ MUST dispatch execution via the concrete backend while keeping outer `stdout` cl
      - `duration_seconds`: elapsed seconds.
      - `finding_count=0`.
      - `artifacts`: `{"log": f"tasks/{task_id}/output/runner.log"}` if present in cache, else `{}`.
-     - `error`: non-empty diagnostic message explaining termination.
+     - `error`: non-empty, single-line, length-bounded diagnostic message formatted with a canonical `<source>: ` prefix (`cm`, `runner`, `timeout`, or `transit`):
+       - `timeout:` when worker dispatch times out or exits with code `124`.
+       - `transit:` when worker dispatch raises `ArtifactCacheError` or reading `tasks/{task_id}/output/receipt.json` fails with an `ArtifactCacheError` other than `ArtifactNotFoundError` (recording the receipt read failure and worker exit code).
+       - `runner:` for all other dispatch failures, missing receipts (`ArtifactNotFoundError`), schema validation errors, exit-`0`-without-receipt, or inconsistent receipts.
        Recovered crash diagnostics MUST be surfaced ([Distributed Execution and Transit REQ-0004](../../systems/distributed-execution-and-transit/spec.md#req-0004)).
    - `run_worker` MUST write the synthesized receipt back to
      `tasks/{task_id}/output/receipt.json` in the injected cache so
      downstream CI steps find a valid receipt.
 3. **Failure-Spill `runner.log` & Task Log Context**:
-   - On unexpected failures or abnormal termination (including a missing or unreadable receipt, or non-zero exits other than expected `fix` exit `3` `NO_FIX`), when `tasks/{task_id}/output/runner.log` exists, `run_worker` MUST fetch its tail via `ArtifactCache.get_tail_bytes` ([ArtifactCache REQ-0001](../artifact-cache/spec.md#req-0001)) rather than an unbounded read.
+   - On unexpected failures or abnormal termination (including a missing or unreadable receipt, or any non-zero exit other than a clean `fix` exit `3` where `receipt.error is None`), when `tasks/{task_id}/output/runner.log` exists, `run_worker` MUST fetch its tail via `ArtifactCache.get_tail_bytes` ([ArtifactCache REQ-0001](../artifact-cache/spec.md#req-0001)) rather than an unbounded read. A `fix` exit-`3` receipt with a non-empty `receipt.error` MUST spill the bounded `runner.log` tail to `stderr`, leaving raw tool output lines inside the tail unaltered.
    - The spilled tail MUST be capped at 64 KiB (`65,536` bytes) and the trailing `100` lines. When byte truncation occurs, the spilled text MUST start at a line boundary when the tail contains an interior newline, or otherwise avoid starting mid-UTF-8-character.
    - `run_worker` MUST write the spill atomically to `stderr`, wrapped in a header and footer that identify `task_id` and the line count.
    - `run_worker` MUST scope the active task logging context to `task_id` so concurrent host logs carry `[task_id]` ([RepoHost REQ-0013](../repohost/spec.md#req-0013)).
+4. **Single-Line Sanitized Error Logging**:
+   - When logging worker dispatch timeouts, unexpected dispatch exceptions, receipt read failures, or fallback receipt writeback failures, `run_worker` MUST emit single-line sanitized log records per [RepoHost REQ-0013](../repohost/spec.md#req-0013), keeping unexpected dispatch tracebacks `DEBUG`-only.
 
 #### Scenario: Synthesized Fail-Closed Receipt on Container OOM Kill
 - **GIVEN** a worker container running task `"fix-finding-001"` that gets OOM-killed (exit `137`)
 - **WHEN** `run_worker("fix-finding-001")` completes
-- **THEN** it returns an `ExecutionReceipt` with `exit_code == 137` and `status == "FAILURE"`
+- **THEN** it returns an `ExecutionReceipt` with `exit_code == 137`, `status == "FAILURE"`, and `error` prefixed with `"runner: "`
 - **AND** `tasks/fix-finding-001/output/receipt.json` is stored in the cache.
+
+#### Scenario: Receipt Cache Read Failure Synthesizes `transit:` Fallback Receipt
+- **GIVEN** a worker task that exits with code `3` and reading `tasks/{task_id}/output/receipt.json` fails with a non-`ArtifactNotFoundError` `ArtifactCacheError` (such as a transient storage error)
+- **WHEN** `run_worker(task_id)` completes
+- **THEN** it returns a synthesized `ExecutionReceipt` with `status == "FAILURE"`, `exit_code == 3`, and `error` prefixed with `"transit: "` recording the receipt read failure and exit code.
+
+#### Scenario: Failed `fix` Exit-3 Receipt Spills Bounded `runner.log` Tail
+- **GIVEN** a `fix` worker task exiting with code `3` while `tasks/{task_id}/output/runner.log` exists in cache and the receipt carries a non-empty `error`
+- **WHEN** `run_worker(task_id)` completes
+- **THEN** `run_worker` MUST spill the bounded `runner.log` tail to `stderr` with raw tool output lines intact
+- **AND** when `receipt.error` is `None`, `run_worker` MUST suppress spilling `runner.log` to `stderr`.
 
 ---
 

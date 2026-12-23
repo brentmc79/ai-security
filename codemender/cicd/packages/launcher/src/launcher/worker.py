@@ -374,8 +374,11 @@ class Worker:
   ) -> Iterator[None]:
     root_logger = logging.getLogger()
     snapshot = snapshot_log_levels()
+    # Layer 2 diagnostic file: preserve raw multi-line `cm` stdout/stderr
+    # (including `std::`, line-bounded failure spills, and 5 MiB tails).
     file_handler = configure_handler(
-        logging.FileHandler(log_path, mode="a", encoding="utf-8")
+        logging.FileHandler(log_path, mode="a", encoding="utf-8"),
+        sanitize=False,
     )
     root_logger.addHandler(file_handler)
     try:

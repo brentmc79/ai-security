@@ -62,7 +62,9 @@ def configure_logging(level: str) -> None:
   Args:
     level: One of `LOG_LEVELS`, case-insensitive.
   """
-  handler = configure_handler(logging.StreamHandler(sys.stderr))
+  # Layer 2 worker output preserves native multi-line `cm` diagnostics
+  # (including `::` tokens such as C++ `std::` symbols) without CI rewriting.
+  handler = configure_handler(logging.StreamHandler(sys.stderr), sanitize=False)
   logging.basicConfig(
       handlers=[handler],
       force=True,

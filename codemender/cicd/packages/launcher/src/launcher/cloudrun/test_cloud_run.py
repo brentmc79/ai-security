@@ -25,6 +25,7 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
+from codemender.log_format import scoped_stderr_logging
 import launcher.cloudrun.client as client_module
 from launcher.base import (
   LauncherError,
@@ -1589,6 +1590,64 @@ class TestCloudRunLauncherLogLevel(unittest.TestCase):
 
     for task_id in ("find", "fix-finding-001", "verify-finding-001"):
       self.assertEqual(cache.get_manifest(task_id).log_level, "error")
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_cloudrun_log_sites_neutralized_by_formatter(self):
+    hostile = "bad\n::error::injected\n##[error]evil"
+    buf = io.StringIO()
+    with (
+        patch.object(sys, "stderr", buf),
+        scoped_stderr_logging("info"),
+    ):
+      # 1. CloudRunClient.run_worker execution failure warning
+      fake_op = MagicMock()
+      fake_op.metadata.name = (
+          "projects/p/locations/us-central1/jobs/j/executions/e1"
+      )
+      fake_op.result.side_effect = RuntimeError(hostile)
+      fake_jobs_client = MagicMock()
+      fake_jobs_client.run_job.return_value = fake_op
+      fake_exec_client = MagicMock()
+      fake_exec_client.cancel_execution.side_effect = RuntimeError(hostile)
+      client = CloudRunClient(
+          CloudRunConfig(project="p", region="us-central1", job_name="j"),
+          jobs_client=fake_jobs_client,
+          executions_client=fake_exec_client,
+      )
+      self.assertEqual(client.run_worker("fix-1", "gs://bucket/run"), 1)
+
+      # 2. CloudRunClient.cancel SDK warning
+      with patch.object(
+          client_module, "_gcloud_cancel_execution", return_value=False
+      ):
+        client.cancel(
+            "projects/p/locations/us-central1/jobs/j/executions/e1"
+        )
+
+      # 3. CloudRunLauncher.stop cancel warning & CloudRunLauncher.run error info
+      mock_client = MagicMock()
+      mock_client.cancel.side_effect = RuntimeError(hostile)
+      mock_client.run.return_value = MagicMock(
+          status="FAILURE", exit_code=1, error=hostile, events=[], stdout=b""
+      )
+      launcher = CloudRunLauncher(client=mock_client)
+      launcher.run("find-diff")
+      launcher.stop()
+
+    rendered = buf.getvalue()
+    self.assertNotIn("::error::", rendered)
+    self.assertNotIn("##[", rendered)
+    lines = rendered.splitlines()
+    self.assertGreaterEqual(len(lines), 4)
+    for line in lines:
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
+    self.assertTrue(any("Cloud Run Job execution failed" in l for l in lines))
+    self.assertTrue(any("Error cancelling execution" in l for l in lines))
+    self.assertTrue(any("Error cancelling Cloud Run client" in l for l in lines))
+    self.assertTrue(
+        any("Cloud Run execution reported error" in l for l in lines)
+    )
 
 
 if __name__ == "__main__":

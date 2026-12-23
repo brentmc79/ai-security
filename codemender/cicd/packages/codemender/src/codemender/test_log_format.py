@@ -32,16 +32,22 @@ import unittest
 
 from codemender.log_format import CodeMenderFormatter
 from codemender.log_format import DEFAULT_LOG_LEVEL
+from codemender.log_format import ERROR_SOURCES
 from codemender.log_format import LOG_LEVELS
+from codemender.log_format import MAX_ERROR_SUMMARY_LENGTH
 from codemender.log_format import PACKAGE_LOGGERS
 from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import align_truncated_tail
 from codemender.log_format import apply_log_level
 from codemender.log_format import configure_handler
+from codemender.log_format import extract_error_source
+from codemender.log_format import format_source_error
 from codemender.log_format import get_task_id
 from codemender.log_format import log_level_to_int
+from codemender.log_format import log_sanitized_exception
 from codemender.log_format import parse_log_level
 from codemender.log_format import restore_log_levels
+from codemender.log_format import sanitize_log_error
 from codemender.log_format import scoped_stderr_logging
 from codemender.log_format import snapshot_log_levels
 from codemender.log_format import task_log_context
@@ -255,10 +261,10 @@ class TestCodeMenderFormatter(unittest.TestCase):
         "1970-01-01 [INFO] codemender.sample hello",
     )
 
-  def test_preserves_exc_info_and_stack_info(self) -> None:
+  def test_sanitizes_exc_info_cached_exc_text_and_stack_info(self) -> None:
     formatter = CodeMenderFormatter()
     try:
-      raise ValueError("bad input")
+      raise ValueError("bad\r\n::error::input\n##[error]ado\x00\x1b[31mred\x7f")
     except ValueError:
       exc_info = sys.exc_info()
 
@@ -266,25 +272,216 @@ class TestCodeMenderFormatter(unittest.TestCase):
         level=logging.ERROR,
         msg="failed",
         exc_info=exc_info,
-        sinfo="Stack (most recent call last):\n  frame",
+        sinfo="Stack (most recent call last):\n  frame ::warning::spoof\n##[warning]x",
     )
     rendered = formatter.format(record)
-    lines = rendered.splitlines()
-    self.assertEqual(
-        lines[0], "1970-01-01T00:00:00Z [ERROR] codemender.sample failed"
+    self.assertNotIn("\n", rendered)
+    self.assertNotIn("\r", rendered)
+    self.assertNotIn("::", rendered)
+    self.assertNotIn("##[", rendered)
+    self.assertTrue(
+        all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in rendered)
     )
-    self.assertIn("ValueError: bad input", rendered)
-    self.assertIn("Stack (most recent call last):", rendered)
+    self.assertTrue(
+        rendered.startswith(
+            "1970-01-01T00:00:00Z [ERROR] codemender.sample failed | "
+        )
+    )
+    self.assertIn(
+        "ValueError: bad : :error: :input # #[error]ado[31mred", rendered
+    )
+    self.assertIn(
+        "| Stack (most recent call last): frame : :warning: :spoof"
+        " # #[warning]x",
+        rendered,
+    )
+    # Direct formatException/formatStack calls also return single-line safe text.
+    exc_line = formatter.formatException(exc_info)
+    self.assertNotIn("\n", exc_line)
+    self.assertNotIn("::", exc_line)
+    self.assertNotIn("##[", exc_line)
+    stack_line = formatter.formatStack("line1\n::error::s\n##[error]t")
+    self.assertEqual(stack_line, "line1 : :error: :s # #[error]t")
 
+    # Pre-cached multi-line exc_text (e.g., cached by another handler) is also
+    # collapsed and neutralized without trusting the cached text.
     cached_exc_record = _make_record(level=logging.ERROR, msg="cached")
-    cached_exc_record.exc_text = "Traceback (cached):\nRuntimeError: cached"
+    cached_exc_record.exc_text = (
+        "Traceback (cached):\nRuntimeError: cached\n::add-mask::secret\n"
+        "##[setvariable]x"
+    )
     rendered_cached = formatter.format(cached_exc_record)
     self.assertEqual(
         rendered_cached,
+        "1970-01-01T00:00:00Z [ERROR] codemender.sample cached | "
+        "Traceback (cached): RuntimeError: cached : :add-mask: :secret"
+        " # #[setvariable]x",
+    )
+
+  def test_neutralizes_messages_controls_and_preserves_long_debug_payloads(
+      self,
+  ) -> None:
+    formatter = CodeMenderFormatter()
+    poisoned = _make_record(
+        level=logging.ERROR,
+        msg="failed: %s",
+        args=(
+            "line1\r\nline2\u2028line3\u2029\x00:\x07:error::inj\n"
+            "#\x1b#[error]ado\x7f https://example.com:8443/v1",
+        ),
+        extra={"task_id": "fix-1\n::notice::bad\r##[section]x"},
+    )
+    rendered = formatter.format(poisoned)
+    self.assertNotIn("\n", rendered)
+    self.assertNotIn("\r", rendered)
+    self.assertNotIn("::", rendered)
+    self.assertNotIn("##[", rendered)
+    self.assertTrue(
+        all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in rendered)
+    )
+    self.assertEqual(
+        rendered,
+        "1970-01-01T00:00:00Z [ERROR] codemender.sample"
+        " [fix-1 : :notice: :bad # #[section]x]"
+        " failed: line1 line2 line3 : :error: :inj"
+        " # #[error]ado https://example.com:8443/v1",
+    )
+
+    # Empty/whitespace-only messages omit trailing whitespace cleanly.
+    blank_record = _make_record(msg="   \r\n\t  ")
+    self.assertEqual(
+        formatter.format(blank_record),
+        "1970-01-01T00:00:00Z [INFO] codemender.sample",
+    )
+
+    # Formatter MUST NOT apply the 500-char summary cap so long DEBUG
+    # tracebacks (up to 2,000+ chars) pass through intact.
+    long_tb = "Traceback (most recent call last):\n" + ("frame_detail " * 155)
+    self.assertGreater(len(long_tb), 2000)
+    debug_record = _make_record(
+        level=logging.DEBUG,
+        msg="Worker dispatch traceback: %s",
+        args=(sanitize_log_error(long_tb, max_length=2000),),
+    )
+    rendered_debug = formatter.format(debug_record)
+    self.assertNotIn("\n", rendered_debug)
+    self.assertGreater(len(rendered_debug), 2000)
+    self.assertIn(sanitize_log_error(long_tb, max_length=2000), rendered_debug)
+
+    # Direct formatMessage() call also neutralizes without truncating.
+    direct = _make_record(msg="x" * 1800 + "\n::error::end")
+    direct.message = direct.getMessage()
+    direct.asctime = formatter.formatTime(direct)
+    rendered_direct = formatter.formatMessage(direct)
+    self.assertNotIn("\n", rendered_direct)
+    self.assertNotIn("::", rendered_direct)
+    self.assertIn("x" * 1800 + " : :error: :end", rendered_direct)
+
+  def test_sanitize_false_preserves_multiline_and_raw_tokens(self) -> None:
+    default_fmt = CodeMenderFormatter()
+    raw_fmt = CodeMenderFormatter(sanitize=False)
+    self.assertTrue(default_fmt.sanitize)
+    self.assertFalse(raw_fmt.sanitize)
+
+    payload = "line1\nstd::vector<int>\n::error::x\n##[error]y"
+    with task_log_context("fix-001"):
+      raw_rendered = raw_fmt.format(_make_record(msg=payload))
+      sanitized_rendered = default_fmt.format(_make_record(msg=payload))
+
+    self.assertEqual(
+        raw_rendered,
+        "1970-01-01T00:00:00Z [INFO] codemender.sample [fix-001]"
+        " line1\nstd::vector<int>\n::error::x\n##[error]y",
+    )
+    self.assertEqual(len(raw_rendered.splitlines()), 4)
+    self.assertIn("std::vector<int>", raw_rendered)
+    self.assertIn("::error::x", raw_rendered)
+    self.assertIn("##[error]y", raw_rendered)
+
+    # Default sanitize=True collapses and neutralizes the same record.
+    self.assertEqual(len(sanitized_rendered.splitlines()), 1)
+    self.assertNotIn("::", sanitized_rendered)
+    self.assertNotIn("##[", sanitized_rendered)
+    self.assertIn("std: :vector<int>", sanitized_rendered)
+
+    # Without task_id, and with exc_info / cached exc_text / stack_info.
+    try:
+      raise ValueError("std::bad_alloc\n::error::boom")
+    except ValueError:
+      exc_info = sys.exc_info()
+
+    exc_record = _make_record(
+        level=logging.ERROR,
+        msg="failed",
+        exc_info=exc_info,
+        sinfo="Stack (most recent call last):\n  frame ::warning::raw",
+    )
+    raw_exc_rendered = raw_fmt.format(exc_record)
+    self.assertGreater(len(raw_exc_rendered.splitlines()), 2)
+    self.assertTrue(
+        raw_exc_rendered.startswith(
+            "1970-01-01T00:00:00Z [ERROR] codemender.sample failed\n"
+        )
+    )
+    self.assertIn("ValueError: std::bad_alloc\n::error::boom", raw_exc_rendered)
+    self.assertIn(
+        "Stack (most recent call last):\n  frame ::warning::raw",
+        raw_exc_rendered,
+    )
+
+    cached_record = _make_record(level=logging.ERROR, msg="cached")
+    cached_record.exc_text = "Traceback (cached):\nRuntimeError: ::error::raw"
+    self.assertEqual(
+        raw_fmt.format(cached_record),
         "1970-01-01T00:00:00Z [ERROR] codemender.sample cached\n"
         "Traceback (cached):\n"
-        "RuntimeError: cached",
+        "RuntimeError: ::error::raw",
     )
+
+  def test_configured_handler_neutralizes_unwrapped_logger_calls(self) -> None:
+    stream = io.StringIO()
+    handler = configure_handler(logging.StreamHandler(stream))
+    logger = logging.getLogger("launcher.cloudrun.test_unwrapped")
+    orig_handlers = list(logger.handlers)
+    orig_propagate = logger.propagate
+    orig_level = logger.level
+    self.addCleanup(self._restore_logger, logger, orig_handlers, orig_propagate, orig_level)
+    logger.handlers = [handler]
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG)
+
+    raw_exc = RuntimeError("timeout\r\n::error::injected\n##[error]ado\x00\x1b[31m")
+    logger.warning("Operation failed for %s: %s", "candidate\n::warning::x", raw_exc)
+    logger.error("Crash with exc_info", exc_info=(type(raw_exc), raw_exc, None))
+
+    lines = stream.getvalue().splitlines()
+    self.assertEqual(len(lines), 2)
+    for line in lines:
+      self.assertNotIn("::", line)
+      self.assertNotIn("##[", line)
+      self.assertTrue(all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in line))
+    self.assertIn(
+        "Operation failed for candidate : :warning: :x: timeout : :error: :injected # #[error]ado[31m",
+        lines[0],
+    )
+    self.assertIn(
+        "Crash with exc_info | RuntimeError: timeout : :error: :injected # #[error]ado[31m",
+        lines[1],
+    )
+
+  @staticmethod
+  def _restore_logger(
+      logger: logging.Logger,
+      handlers: list[logging.Handler],
+      propagate: bool,
+      level: int,
+  ) -> None:
+    for h in list(logger.handlers):
+      if h not in handlers:
+        h.close()
+    logger.handlers = handlers
+    logger.propagate = propagate
+    logger.setLevel(level)
 
   def test_concurrent_threads_isolate_task_context(self) -> None:
     formatter = CodeMenderFormatter()
@@ -522,6 +719,57 @@ class TestLogLevelScoping(unittest.TestCase):
         output,
     )
 
+  def test_configure_handler_sanitize_option_and_scoped_stderr_default(
+      self,
+  ) -> None:
+    payload = "line1\nstd::vector<int>\n::error::x\n##[error]y"
+
+    # Default configure_handler(handler) is fail-closed (sanitize=True).
+    default_stream = io.StringIO()
+    default_handler = configure_handler(logging.StreamHandler(default_stream))
+    self.assertIsInstance(default_handler.formatter, CodeMenderFormatter)
+    assert isinstance(default_handler.formatter, CodeMenderFormatter)
+    self.assertTrue(default_handler.formatter.sanitize)
+
+    # Opt-out configure_handler(handler, sanitize=False) preserves raw lines
+    # while keeping PackageScopedDebugFilter attached.
+    raw_stream = io.StringIO()
+    raw_handler = configure_handler(
+        logging.StreamHandler(raw_stream), sanitize=False
+    )
+    self.assertIsInstance(raw_handler.formatter, CodeMenderFormatter)
+    assert isinstance(raw_handler.formatter, CodeMenderFormatter)
+    self.assertFalse(raw_handler.formatter.sanitize)
+    self.assertTrue(
+        any(isinstance(f, PackageScopedDebugFilter) for f in raw_handler.filters)
+    )
+
+    self._root.addHandler(default_handler)
+    self._root.addHandler(raw_handler)
+    apply_log_level("info")
+    logging.getLogger("codemender.sanitize_opt").info("%s", payload)
+
+    default_out = default_stream.getvalue()
+    self.assertEqual(len(default_out.splitlines()), 1)
+    self.assertNotIn("::", default_out)
+    self.assertNotIn("##[", default_out)
+
+    raw_out = raw_stream.getvalue()
+    self.assertEqual(len(raw_out.splitlines()), 4)
+    self.assertIn("std::vector<int>", raw_out)
+    self.assertIn("::error::x", raw_out)
+    self.assertIn("##[error]y", raw_out)
+
+    # scoped_stderr_logging always uses fail-closed sanitization by default.
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+      with scoped_stderr_logging("info"):
+        logging.getLogger("codemender.scoped_sanitize").info("%s", payload)
+    scoped_out = stderr_buf.getvalue()
+    self.assertEqual(len(scoped_out.splitlines()), 1)
+    self.assertNotIn("::", scoped_out)
+    self.assertNotIn("##[", scoped_out)
+
   def test_scoped_stderr_logging_suppresses_explicit_third_party_debug(
       self,
   ) -> None:
@@ -615,6 +863,388 @@ class TestAlignTruncatedTail(unittest.TestCase):
     ):
       with self.subTest(raw=raw):
         self.assertEqual(align_truncated_tail(raw), raw)
+
+
+class TestErrorSourceAndLogSanitization(unittest.TestCase):
+  """Tests for `sanitize_log_error`, `format_source_error`, and `extract_error_source`."""
+
+  def test_exported_error_constants(self) -> None:
+    self.assertEqual(ERROR_SOURCES, ("cm", "runner", "timeout", "transit"))
+    self.assertEqual(MAX_ERROR_SUMMARY_LENGTH, 500)
+
+  def test_sanitize_log_error_handles_none_empty_and_whitespace(self) -> None:
+    for raw in (None, "", "   ", "\r\n\t\x0b\x0c", "\x00\x07\x1b\x7f"):
+      with self.subTest(raw=raw):
+        self.assertEqual(sanitize_log_error(raw), "")
+
+  def test_sanitize_log_error_strips_newlines_crs_and_control_chars(
+      self,
+  ) -> None:
+    raw = (
+        "  line1\r\nline2\n\tline3\u2028line4\u2029"
+        "line5\x00with\x07bell\x1b[31mred\x7fend  "
+    )
+    sanitized = sanitize_log_error(raw)
+    self.assertEqual(
+        sanitized, "line1 line2 line3 line4 line5withbell[31mredend"
+    )
+    self.assertNotIn("\n", sanitized)
+    self.assertNotIn("\r", sanitized)
+    self.assertTrue(
+        all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in sanitized)
+    )
+
+  def test_sanitize_log_error_collapses_control_separated_spaces(self) -> None:
+    self.assertEqual(
+        sanitize_log_error("foo \x00 bar\x1b \x7f baz"), "foo bar baz"
+    )
+
+  def test_sanitize_log_error_neutralizes_ci_command_markers(self) -> None:
+    cases = (
+        ("::error::boom", ": :error: :boom"),
+        (":::triple:::", ": : :triple: : :"),
+        ("::::quad", ": : : :quad"),
+        ("##[error]ado command", "# #[error]ado command"),
+        ("###[warning]triple hash", "# # #[warning]triple hash"),
+        ("####[section]quad hash", "# # # #[section]quad hash"),
+        (
+            "prefix\n::add-mask::secret\r\n##[setvariable]x",
+            "prefix : :add-mask: :secret # #[setvariable]x",
+        ),
+        # Control-char evasion inside command delimiters must be caught.
+        (
+            ":\x00:error:\x07:spoof #\x1b#[error]spoof",
+            ": :error: :spoof # #[error]spoof",
+        ),
+        # Plain hashes not followed by `[` are preserved.
+        ("### heading ##123 #not-cmd", "### heading ##123 #not-cmd"),
+    )
+    for raw, expected in cases:
+      with self.subTest(raw=raw):
+        actual = sanitize_log_error(raw)
+        self.assertEqual(actual, expected)
+        self.assertNotIn("::", actual)
+        self.assertNotIn("##[", actual)
+        # Sanitization must be idempotent.
+        self.assertEqual(sanitize_log_error(actual), actual)
+
+  def test_sanitize_log_error_preserves_single_colons(self) -> None:
+    sample = (
+        "cm: fetch https://example.com:8443/api/v1 failed at"
+        " 2026-03-15T12:34:56Z (reason: exit 1)"
+    )
+    self.assertEqual(sanitize_log_error(sample), sample)
+
+  def test_sanitize_log_error_truncation_bounds(self) -> None:
+    exact = "a" * MAX_ERROR_SUMMARY_LENGTH
+    self.assertEqual(sanitize_log_error(exact), exact)
+
+    over = "a" * (MAX_ERROR_SUMMARY_LENGTH + 25)
+    trimmed = sanitize_log_error(over)
+    self.assertEqual(len(trimmed), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertTrue(trimmed.endswith("..."))
+    self.assertEqual(trimmed, ("a" * (MAX_ERROR_SUMMARY_LENGTH - 3)) + "...")
+
+    # Custom max_length bounds, including trailing-space cleanup and small caps.
+    self.assertEqual(sanitize_log_error("abcdef", max_length=6), "abcdef")
+    self.assertEqual(sanitize_log_error("abcdefg", max_length=6), "abc...")
+    self.assertEqual(sanitize_log_error("hello world", max_length=9), "hello...")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=4), "a...")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=3), "abc")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=1), "a")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=0), "")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=-5), "")
+
+    # Neutralization expansion must still respect max_length with zero `::`.
+    expanded = sanitize_log_error("::" * 20, max_length=15)
+    self.assertLessEqual(len(expanded), 15)
+    self.assertTrue(expanded.endswith("..."))
+    self.assertNotIn("::", expanded)
+
+    # max_length=None disables truncation while still neutralizing.
+    unbounded_raw = ("a" * 2100) + "\r\n::error::tail\n##[warning]end"
+    unbounded = sanitize_log_error(unbounded_raw, max_length=None)
+    self.assertGreater(len(unbounded), 2100)
+    self.assertEqual(
+        unbounded, ("a" * 2100) + " : :error: :tail # #[warning]end"
+    )
+    self.assertEqual(sanitize_log_error(None, max_length=None), "")
+    self.assertEqual(sanitize_log_error("   ", max_length=None), "")
+
+  def test_format_source_error_validates_source(self) -> None:
+    for valid in ERROR_SOURCES:
+      with self.subTest(valid=valid):
+        formatted = format_source_error(valid, "something failed")
+        self.assertEqual(formatted, f"{valid}: something failed")
+        self.assertEqual(extract_error_source(formatted), valid)
+
+    for invalid in ("", "CM", "Timeout", "unknown", "cm:", " runner ", None, 42):
+      with self.subTest(invalid=invalid):
+        with self.assertRaisesRegex(
+            ValueError, "cm, runner, timeout, transit"
+        ):
+          format_source_error(invalid, "msg")  # type: ignore[arg-type]
+
+  def test_format_source_error_normalizes_multiline_controls_and_blank(
+      self,
+  ) -> None:
+    self.assertEqual(
+        format_source_error("cm", "  line1\r\nline2\t\x00\x1b\x7f line3  "),
+        "cm: line1 line2 line3",
+    )
+    for blank in ("", "   ", "\r\n\t", "\x00\x1f\x7f", "cm:", "cm:   \n\t"):
+      with self.subTest(blank=blank):
+        formatted = format_source_error("cm", blank)
+        self.assertTrue(formatted.startswith("cm: "))
+        self.assertGreater(len(formatted), len("cm: "))
+        self.assertEqual(extract_error_source(formatted), "cm")
+        self.assertEqual(format_source_error("cm", formatted), formatted)
+
+  def test_format_source_error_is_idempotent_and_avoids_double_prefix(
+      self,
+  ) -> None:
+    once = format_source_error("timeout", "worker timed out after 300s")
+    self.assertEqual(once, "timeout: worker timed out after 300s")
+    self.assertEqual(format_source_error("timeout", once), once)
+    self.assertEqual(
+        format_source_error("timeout", "  TIMEOUT:\n  worker timed out  "),
+        "timeout: worker timed out",
+    )
+    # Different source prefixes and non-delimited tokens (e.g. Docker tags)
+    # are preserved under the outer source tag.
+    self.assertEqual(
+        format_source_error("runner", "runner:latest pull failed"),
+        "runner: runner:latest pull failed",
+    )
+    self.assertEqual(
+        format_source_error("timeout", "runner: killed"),
+        "timeout: runner: killed",
+    )
+
+  def test_format_source_error_respects_max_length(self) -> None:
+    long_msg = "x" * (MAX_ERROR_SUMMARY_LENGTH + 50)
+    bounded = format_source_error("transit", long_msg)
+    self.assertEqual(len(bounded), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertTrue(bounded.startswith("transit: "))
+    self.assertTrue(bounded.endswith("..."))
+    self.assertEqual(extract_error_source(bounded), "transit")
+
+    short = format_source_error("cm", "abcdefghijklmnop", max_length=12)
+    self.assertEqual(short, "cm: abcde...")
+    self.assertEqual(len(short), 12)
+    self.assertEqual(format_source_error("cm", "boom", max_length=3), "cm:")
+    self.assertEqual(format_source_error("cm", "boom", max_length=0), "")
+
+    # max_length=None skips truncation while keeping single-line & prefix rules.
+    unbounded_detail = "cm: " + ("x" * 600) + "\nROOT_CAUSE"
+    unbounded = format_source_error("cm", unbounded_detail, max_length=None)
+    self.assertEqual(unbounded, "cm: " + ("x" * 600) + " ROOT_CAUSE")
+    self.assertGreater(len(unbounded), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertEqual(extract_error_source(unbounded), "cm")
+    self.assertEqual(
+        format_source_error("cm", "", max_length=None), "cm: unknown error"
+    )
+
+  def test_format_source_error_composes_with_sanitize_log_error(self) -> None:
+    tagged = format_source_error("cm", "bad ::error::\n##[error]x")
+    sanitized = sanitize_log_error(tagged)
+    self.assertEqual(sanitized, "cm: bad : :error: : # #[error]x")
+    self.assertEqual(extract_error_source(sanitized), "cm")
+
+  def test_extract_error_source_strict_prefix_matching(self) -> None:
+    for text, expected in (
+        ("cm: analysis failed", "cm"),
+        ("runner: unexpected crash", "runner"),
+        ("timeout: exceeded 600s", "timeout"),
+        ("transit: cache write failed", "transit"),
+        ("cm:", "cm"),
+        ("runner:   ", "runner"),
+        ("   \t\n timeout:\tdeadline exceeded", "timeout"),
+        ("CM: uppercase tag", "cm"),
+        ("Transit: mixed case", "transit"),
+        ("cm:\nnewline after colon", "cm"),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(extract_error_source(text), expected)
+
+    for non_match in (
+        None,
+        "",
+        "   ",
+        "cm",
+        "cm:no-space",
+        "cm:: double colon",
+        "runner:latest image",
+        "cms: unknown prefix",
+        "timeout_error: unknown prefix",
+        "unknown: not canonical",
+        "find-diff failed: cm: mid-string",
+        "prefix runner: mid-string",
+        "https://example.com:8443",
+        "\x00cm: hidden control prefix",
+        123,
+    ):
+      with self.subTest(non_match=non_match):
+        self.assertIsNone(extract_error_source(non_match))  # type: ignore[arg-type]
+
+
+class TestLogSanitizedException(unittest.TestCase):
+  """Tests for `log_sanitized_exception`."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self._root = logging.getLogger()
+    self._orig_handlers = list(self._root.handlers)
+    self._orig_levels = snapshot_log_levels()
+    self.addCleanup(self._restore)
+
+  def _restore(self) -> None:
+    for handler in list(self._root.handlers):
+      if handler not in self._orig_handlers:
+        self._root.removeHandler(handler)
+        handler.close()
+    self._root.handlers[:] = self._orig_handlers
+    restore_log_levels(self._orig_levels)
+
+  def test_logs_only_sanitized_error_at_info_and_debug_traceback_at_debug(
+      self,
+  ) -> None:
+    poisoned_msg = "boom\r\n::error::inject\n##[error]ado\x00\x1b[31mred\x7f"
+    log = logging.getLogger("codemender.test_log_sanitized_exception")
+
+    # At INFO: single-line sanitized ERROR, no DEBUG / traceback line.
+    info_buf = io.StringIO()
+    with contextlib.redirect_stderr(info_buf):
+      with scoped_stderr_logging("info"):
+        try:
+          raise RuntimeError(poisoned_msg)
+        except RuntimeError as exc:
+          log_sanitized_exception(log, "Worker dispatch failed", exc)
+
+    info_lines = info_buf.getvalue().splitlines()
+    self.assertEqual(len(info_lines), 1)
+    self.assertIn("[ERROR]", info_lines[0])
+    self.assertIn(
+        "Worker dispatch failed: boom : :error: :inject # #[error]ado[31mred",
+        info_lines[0],
+    )
+    self.assertNotIn("::error::", info_lines[0])
+    self.assertNotIn("##[", info_lines[0])
+    self.assertNotIn("Traceback", info_lines[0])
+
+    # At DEBUG: ERROR line + single-line sanitized DEBUG traceback line.
+    debug_buf = io.StringIO()
+    with contextlib.redirect_stderr(debug_buf):
+      with scoped_stderr_logging("debug"):
+        try:
+          raise RuntimeError(poisoned_msg)
+        except RuntimeError as exc:
+          log_sanitized_exception(log, "Worker dispatch failed", exc)
+
+    debug_lines = debug_buf.getvalue().splitlines()
+    self.assertEqual(len(debug_lines), 2)
+    self.assertIn("[ERROR]", debug_lines[0])
+    self.assertIn("[DEBUG]", debug_lines[1])
+    self.assertIn("Worker dispatch failed traceback:", debug_lines[1])
+    self.assertIn("Traceback (most recent call last):", debug_lines[1])
+    self.assertIn(
+        "RuntimeError: boom : :error: :inject # #[error]ado[31mred",
+        debug_lines[1],
+    )
+    for line in debug_lines:
+      self.assertNotIn("::error::", line)
+      self.assertNotIn("##[", line)
+      self.assertTrue(all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in line))
+
+  def test_preserves_2000_char_debug_traceback_and_respects_custom_cap(
+      self,
+  ) -> None:
+    log = logging.getLogger("codemender.test_log_sanitized_exception_len")
+    # Build an exception whose traceback exceeds 2,000 characters.
+    huge_payload = "detail-" * 400
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+      with scoped_stderr_logging("debug"):
+        try:
+          raise ValueError(huge_payload)
+        except ValueError as exc:
+          log_sanitized_exception(log, "Long failure", exc)
+
+    lines = buf.getvalue().splitlines()
+    self.assertEqual(len(lines), 2)
+    # ERROR summary is capped at MAX_ERROR_SUMMARY_LENGTH (500).
+    error_payload = lines[0].split("Long failure: ", 1)[1]
+    self.assertEqual(len(error_payload), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertTrue(error_payload.endswith("..."))
+    # DEBUG traceback preserves up to 2,000 chars (not clipped to 500!).
+    tb_payload = lines[1].split("Long failure traceback: ", 1)[1]
+    self.assertEqual(len(tb_payload), 2000)
+    self.assertTrue(tb_payload.endswith("..."))
+
+    # Custom max_traceback_length is honored.
+    custom_buf = io.StringIO()
+    with contextlib.redirect_stderr(custom_buf):
+      with scoped_stderr_logging("debug"):
+        try:
+          raise ValueError(huge_payload)
+        except ValueError as exc:
+          log_sanitized_exception(
+              log, "Custom cap", exc, max_traceback_length=120
+          )
+
+    custom_lines = custom_buf.getvalue().splitlines()
+    self.assertEqual(len(custom_lines), 2)
+    custom_tb = custom_lines[1].split("Custom cap traceback: ", 1)[1]
+    self.assertEqual(len(custom_tb), 120)
+    self.assertTrue(custom_tb.endswith("..."))
+
+  def test_formats_exception_outside_active_except_and_sanitizes_context(
+      self,
+  ) -> None:
+    log = logging.getLogger("codemender.test_log_sanitized_exception_outside")
+    caught: RuntimeError | None = None
+    try:
+      raise RuntimeError("stored failure")
+    except RuntimeError as exc:
+      caught = exc
+    assert caught is not None
+
+    # Use a plain handler (without CodeMenderFormatter) to verify
+    # log_sanitized_exception sanitizes context and exception itself too.
+    plain_handler = _ListHandler()
+    plain_handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    self._root.addHandler(plain_handler)
+    apply_log_level("debug")
+
+    log_sanitized_exception(
+        log, "Context\n::error::ctx\n##[error]x", caught
+    )
+    log_sanitized_exception(
+        log, "Fresh exc", ValueError("no traceback yet")
+    )
+
+    self.assertEqual(len(plain_handler.messages), 4)
+    self.assertEqual(
+        plain_handler.messages[0],
+        "ERROR Context : :error: :ctx # #[error]x: stored failure",
+    )
+    self.assertNotIn("NoneType: None", plain_handler.messages[1])
+    self.assertIn("RuntimeError: stored failure", plain_handler.messages[1])
+    self.assertIn(
+        "Traceback (most recent call last):", plain_handler.messages[1]
+    )
+    self.assertEqual(
+        plain_handler.messages[2],
+        "ERROR Fresh exc: no traceback yet",
+    )
+    self.assertEqual(
+        plain_handler.messages[3],
+        "DEBUG Fresh exc traceback: ValueError: no traceback yet",
+    )
+    for msg in plain_handler.messages:
+      self.assertNotIn("\n", msg)
+      self.assertNotIn("::", msg)
+      self.assertNotIn("##[", msg)
 
 
 if __name__ == "__main__":

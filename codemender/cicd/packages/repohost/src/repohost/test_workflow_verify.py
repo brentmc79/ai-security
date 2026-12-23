@@ -23,21 +23,24 @@
 
 from collections.abc import Sequence
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 from typing import Any, Optional
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from artifactstore.testing import InMemoryArtifactStore
 from codemender.cm import Finding
+from codemender.log_format import scoped_stderr_logging
 from codemender.sarif import SarifDocument
 from launcher import validators
 from launcher.base import Launcher, LauncherError
 from launcher.cache import safe_git_run
 from launcher.cache.local import LocalArtifactCache
 from launcher.cache.models import ExecutionReceipt
+from repohost import export as export_mod
 from repohost.formatting import (
     CELL_DISMISSED,
     CELL_PATCH,
@@ -380,6 +383,8 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     self.assertEqual(len(replies), 2)
     self.assertIn(verify_tag("in-progress", "finding_001"), replies[0])
     self.assertIn(verify_tag("failed", "finding_001"), replies[1])
+    self.assertNotIn("unexpected bug", replies[1])
+    self.assertIn("Check the CI job logs or `cm-logs` artifact", replies[1])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
@@ -695,7 +700,25 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             ),
             False, False, VerifyStatus.ERROR, "false",
             verify_tag("failed", "finding_001"),
-            "Worker crashed with SIGKILL", "Worker crashed",
+            "Verification failed** for finding finding_001. Check the CI job"
+            " logs or `cm-logs` artifact for details.",
+            "Worker crashed with SIGKILL",
+            "Worker crashed",
+        ),
+        (
+            "launcher_error_timeout_source",
+            RecordingLauncher(
+                cache=self.cache,
+                verify_error=LauncherError(
+                    "timeout: verify exceeded 55m\nTraceback raw"
+                ),
+            ),
+            False, False, VerifyStatus.ERROR, "false",
+            verify_tag("failed", "finding_001"),
+            "Verification failed** for finding finding_001: verification timed"
+            " out. Check the CI job logs or `cm-logs` artifact for details.",
+            "Traceback raw",
+            "timeout: verify exceeded 55m\nTraceback raw",
         ),
         (
             "cancelled",
@@ -703,7 +726,10 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
                 cache=self.cache, verify_error=KeyboardInterrupt()
             ),
             False, False, VerifyStatus.ERROR, "false",
-            verify_tag("failed", "finding_001"), "cancelled", "cancelled",
+            verify_tag("failed", "finding_001"),
+            "Verification cancelled** for finding finding_001. You can retry",
+            None,
+            "cancelled",
         ),
         (
             "worker_not_ok",
@@ -717,13 +743,46 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
                 ],
             ),
             False, False, VerifyStatus.ERROR, "false",
-            verify_tag("failed", "finding_001"), "OOM", "OOM",
+            verify_tag("failed", "finding_001"),
+            "Verification failed** for finding finding_001. Check the CI job"
+            " logs or `cm-logs` artifact for details.",
+            "OOM",
+            "OOM",
+        ),
+        (
+            "worker_not_ok_cm_source",
+            RecordingLauncher(
+                cache=self.cache,
+                outcomes=[
+                    make_verify_outcome(
+                        "finding_001", status="ERROR",
+                        receipt_status="FAILURE",
+                        error="cm: verify exited with code 3\nraw stderr",
+                    )
+                ],
+            ),
+            False, False, VerifyStatus.ERROR, "false",
+            verify_tag("failed", "finding_001"),
+            "Verification failed** for finding finding_001: CodeMender"
+            " verification encountered an error. Check the CI job logs or"
+            " `cm-logs` artifact for details.",
+            "raw stderr",
+            "cm: verify exited with code 3\nraw stderr",
         ),
     ]
-    for (
-        label, launcher, expect_ok, expect_dismissed, expect_status,
-        expect_out, expect_tag, expect_prose, expect_err,
-    ) in cases:
+    for case in cases:
+      if len(case) == 9:
+        (
+            label, launcher, expect_ok, expect_dismissed, expect_status,
+            expect_out, expect_tag, expect_prose, expect_err,
+        ) = case
+        forbidden_in_reply = None
+      else:
+        (
+            label, launcher, expect_ok, expect_dismissed, expect_status,
+            expect_out, expect_tag, expect_prose, forbidden_in_reply,
+            expect_err,
+        ) = case
       with self.subTest(case=label):
         host = InMemoryRepoHost(change_context=self.change_ctx)
         outcome = Workflow(
@@ -755,8 +814,53 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             expect_prose,
             replies[1].lower() if expect_prose.islower() else replies[1],
         )
+        if forbidden_in_reply is not None:
+          self.assertNotIn(forbidden_in_reply, replies[1])
         self.assertIsNotNone(VERIFY_TAG_RE.search(replies[0]))
         self.assertIsNotNone(VERIFY_TAG_RE.search(replies[1]))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_fail_verify_passes_closed_set_phrase_to_custom_renderer(
+      self,
+  ) -> None:
+    store = self.make_store()
+    cases = [
+        ("transit", "artifact transit failed"),
+        ("runner", "verification runner encountered an error"),
+        ("timeout", "verification timed out"),
+        ("cm", "CodeMender verification encountered an error"),
+        (None, None),
+    ]
+    for source, expected_clause in cases:
+      with self.subTest(source=source):
+        raw_err = (
+            f"{source}: raw internal detail\nTraceback\n::error::bad"
+            if source
+            else "raw internal detail\nTraceback\n::error::bad"
+        )
+        err = LauncherError(raw_err)
+        seen_reasons: list[str | None] = []
+
+        def _custom_reply(fid, status, reason=None):
+          del fid, status
+          seen_reasons.append(reason)
+          return f"CUSTOM REPLY: {reason}"
+
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        launcher = RecordingLauncher(cache=self.cache, verify_error=err)
+        outcome = Workflow(
+            host,
+            launcher,
+            self.config,
+            artifact_store=store,
+            render_verify_reply=_custom_reply,
+        ).run_verify("c100", "finding_001", verify_reply_id="lock-1")
+        self.assertEqual(outcome.status, VerifyStatus.ERROR)
+        self.assertEqual(outcome.error, raw_err)
+        self.assertEqual(seen_reasons, [expected_clause])
+        self.assertNotIn("raw internal detail", host.replies[-1][1])
+        self.assertNotIn("Traceback", host.replies[-1][1])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   def test_dismiss_reason_forwarded_for_all_verify_statuses(self) -> None:
@@ -1260,6 +1364,137 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     self.assertEqual(outcome3.status, VerifyStatus.ERROR)
     self.assertIn("worker crash", outcome3.error or "")
     self.assertEqual(raw_host3.emitted_outputs.get("dismissed"), "false")
+
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_real_launcher_verify_failures_flow_to_templated_replies(
+      self,
+  ) -> None:
+    store = self.make_store()
+    cases = [
+        (
+            "dispatch-timeout",
+            "verification timed out",
+            ("timeout:", "Worker dispatch timed out: worker hung"),
+            lambda task_id, cache: (_ for _ in ()).throw(
+                TimeoutError("worker hung\n::error::inject")
+            ),
+        ),
+        (
+            "cm-exit3-receipt",
+            "CodeMender verification encountered an error",
+            ("cm: verifier crashed\n##[error]bad",),
+            lambda task_id, cache: (
+                cache.put_receipt(
+                    task_id,
+                    ExecutionReceipt(
+                        status="FAILURE",
+                        exit_code=3,
+                        command="verify",
+                        task_id=task_id,
+                        started_at="2026-01-01T00:00:00Z",
+                        completed_at="2026-01-01T00:00:01Z",
+                        duration_seconds=1.0,
+                        finding_count=0,
+                        error="cm: verifier crashed\n##[error]bad",
+                    ),
+                ),
+                3,
+            )[-1],
+        ),
+    ]
+    for label, expected_clause, expected_fragments, dispatch_fn in cases:
+      with self.subTest(case=label):
+        cache = LocalArtifactCache(Path(self.temp_dir.name) / f"cache_{label}")
+
+        class _FailingVerifyLauncher(Launcher):
+
+          def ensure_repo_snapshot(
+              self, repo_dir: Path | str, base_ref: str | None = None
+          ) -> None:
+            del repo_dir, base_ref
+
+          def _dispatch_worker(
+              self, task_id: str, timeout_seconds: Optional[int] = None
+          ) -> int:
+            del timeout_seconds
+            return dispatch_fn(task_id, self.cache)
+
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        wf = Workflow(
+            host,
+            _FailingVerifyLauncher(cache=cache),
+            self.config,
+            artifact_store=store,
+        )
+        with patch("sys.stderr", new_callable=io.StringIO):
+          outcome = wf.run_verify(
+              "c100", "finding_001", verify_reply_id="lock-1"
+          )
+
+        self.assertEqual(outcome.status, VerifyStatus.ERROR)
+        for fragment in expected_fragments:
+          self.assertIn(fragment, outcome.error or "")
+        final_reply = host.replies[-1][1]
+        self.assertIn(expected_clause, final_reply)
+        self.assertNotIn("worker hung", final_reply)
+        self.assertNotIn("verifier crashed", final_reply)
+        self.assertNotIn("::error::", final_reply)
+        self.assertNotIn("##[error]", final_reply)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_verify_summary_json_enforces_4096_char_cap_and_truncated_flag(
+      self,
+  ) -> None:
+    store = self.make_store()
+    oversized_err = "cm: " + ("V" * (export_mod.LOG_BUNDLE_MAX_ERROR_CHARS + 500))
+    host = InMemoryRepoHost(change_context=self.change_ctx)
+    launcher = RecordingLauncher(
+        cache=self.cache, verify_error=LauncherError(oversized_err)
+    )
+    wf = Workflow(host, launcher, self.config, artifact_store=store)
+    outcome = wf.run_verify("c100", "finding_001", verify_reply_id="lock-1")
+    self.assertEqual(outcome.status, VerifyStatus.ERROR)
+    self.assertEqual(outcome.error, oversized_err)
+
+    out_dir = Path(self.temp_dir.name) / "verify_long_err"
+    wf.export_artifacts(out_dir)
+    summary = json.loads(
+        (out_dir / "cm-logs/summary.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(summary["status"], "ERROR")
+    self.assertTrue(summary["truncated"])
+    self.assertEqual(
+        len(summary["error"]), export_mod.LOG_BUNDLE_MAX_ERROR_CHARS
+    )
+    self.assertTrue(summary["error"].endswith("... [truncated]"))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_export_unsafe_verify_sarif_candidate_neutralized_by_formatter(
+      self,
+  ) -> None:
+    fake_cache = MagicMock()
+    fake_cache.get_receipt.return_value = MagicMock(
+        artifacts={
+            "sarif": "../escape\n::error::injected\n##[error]forged",
+        }
+    )
+    stderr_buf = io.StringIO()
+    with patch("sys.stderr", stderr_buf), scoped_stderr_logging("warning"):
+      resolved = export_mod._resolve_verify_sarif_key(
+          fake_cache, "finding_001", "verify-finding_001"
+      )
+    self.assertEqual(
+        resolved, "tasks/verify-finding_001/output/finding_001.sarif"
+    )
+    lines = [ln for ln in stderr_buf.getvalue().splitlines() if ln.strip()]
+    self.assertEqual(len(lines), 1)
+    self.assertIn("repohost.export", lines[0])
+    self.assertNotIn("::error::", lines[0])
+    self.assertNotIn("##[error]", lines[0])
 
 
 if __name__ == "__main__":

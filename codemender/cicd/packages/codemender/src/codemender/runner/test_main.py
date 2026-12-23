@@ -221,6 +221,27 @@ class TestConfigureLogging(unittest.TestCase):
     for name in PACKAGE_LOGGERS:
       self.assertEqual(logging.getLogger(name).level, logging.NOTSET)
 
+  def test_configure_logging_preserves_multiline_cm_diagnostics(self) -> None:
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      cli_main.configure_logging("info")
+      self.assertEqual(len(self._root.handlers), 1)
+      formatter = self._root.handlers[0].formatter
+      self.assertIsInstance(formatter, CodeMenderFormatter)
+      assert isinstance(formatter, CodeMenderFormatter)
+      self.assertFalse(formatter.sanitize)
+
+      logging.getLogger("codemender.cm").error(
+          "line1\nstd::vector<int>\n::error::x\n##[error]y"
+      )
+
+    lines = stderr.getvalue().splitlines()
+    self.assertEqual(len(lines), 4)
+    self.assertTrue(lines[0].endswith("[ERROR] codemender.cm line1"))
+    self.assertEqual(lines[1], "std::vector<int>")
+    self.assertEqual(lines[2], "::error::x")
+    self.assertEqual(lines[3], "##[error]y")
+
   def test_parser_reuses_shared_log_levels_and_default(self) -> None:
     parser = cli_main.build_parser()
     for level in LOG_LEVELS:

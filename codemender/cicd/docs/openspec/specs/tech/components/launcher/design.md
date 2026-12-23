@@ -55,7 +55,6 @@ governing the `Launcher` component.
 - Implementing container-internal worker execution (governed by [Worker](../worker/spec.md)).
 - Implementing underlying storage drivers (governed by [ArtifactCache](../artifact-cache/spec.md)).
 - Long-term findings database persistence (deferred to future `packages/store`).
-- Cleaning up legacy raw-log fallback text attached to `LauncherError` messages (out of scope of the bounded failure-spill and `log_level` propagation change).
 
 ---
 
@@ -128,7 +127,8 @@ classDiagram
 
     class ParallelResult {
       +str task_id
-      +ExecutionReceipt receipt
+      +ExecutionReceipt|None receipt
+      +int|None exit_code
       +str error
     }
 
@@ -249,8 +249,10 @@ class ParallelTask:
 
 @attrs.define(frozen=True)
 class ParallelResult:
-  task_id: str
-  receipt: ExecutionReceipt
+  key: Any = None
+  task_id: str = ""
+  receipt: ExecutionReceipt | None = None
+  exit_code: int | None = None
   error: str = ""
 
 
@@ -305,7 +307,8 @@ class VerifyOutcome:
 - **Configuration Parameter Precedence**: When resolving execution parameters (`max_workers`, `diff_workers`, `timeout_seconds`), explicit method arguments take highest precedence, followed by explicit launcher-level configuration overrides (`LauncherConfig` or backend constructor `timeout_seconds`), and finally module-level defaults (`DEFAULT_MAX_PARALLEL = 4` and per-command Layer 2 container ceilings derived from `launcher.timeouts` per [Timeouts](../timeouts/spec.md#req-0002)). Concrete backends (`LocalDockerLauncher`, `CloudRunLauncher`, and `CloudRunClient`) likewise use the Layer 3 sandbox job ceiling from `launcher.timeouts` when no per-task timeout is supplied.
 - **Log-Level Propagation via `RunManifest.log_level`**: `Launcher` validates and normalizes its optional `log_level` (default `"info"`) against `{"debug", "info", "warning", "error"}` and populates `RunManifest.log_level` when staging `find-diff`, `fix`, and `verify` manifests. Reusing the existing `RunManifest.log_level` field preserves compatibility with existing worker container images, avoids adding new wire fields or environment-variable overrides, and avoids passing extra flags to upstream `cm`.
 - **Snapshot Bundling, Ancestry & Clean Worktree Invariant**: `ensure_repo_snapshot()` bundles `shared/repo.bundle` via `git bundle create`. To satisfy worker clean-tree prerequisites (`cm fix` and `cm verify` require an unmodified git index and working copy) without complex filesystem staging or manual `.git/config` allowlisting, `ensure_repo_snapshot` packages `HEAD` and `<base_ref>` (or `HEAD` alone when `base_ref=None` for `verify`) directly into a Git bundle. Git bundles inherently transport only Git object packs and ref tips, excluding host `.git/config`, executable hooks, credential helpers, and ambient files. When cloned by the worker, Git automatically instantiates a pristine repository with a clean index and default hooks. Subprocesses scrub ambient `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE`. Differential snapshots (`base_ref` set) reuse a cached bundle only if `HEAD` SHA, `base_ref`, and resolved `base_commit_sha` all match; HEAD-only snapshots (`base_ref=None`, invoked eagerly by `verify(repo_dir, ...)`) reuse any cached bundle matching `HEAD` SHA without overwriting a warm differential bundle.
-- **SARIF Splitting, Verification Resolution & Bounds Enforcement**: `find()` verifies `report.sarif` does not exceed 10 MB (`_MAX_ARTIFACT_BYTES`) before parsing, splitting multi-finding reports via `codemender.sarif.SarifDocument.from_json()` / `to_findings()`. `fix()` and `verify()` deduplicate `finding_ids` preserving encounter order and sanitize with `^[a-zA-Z0-9_-]+\Z`. `verify()` guards against failed runs: if `receipt.status != "SUCCESS"`, SARIF parsing is skipped (yielding `status="ERROR"` and `ok=False`); on success, it resolves `receipt.artifacts.get("sarif")` falling back to `tasks/{task_id}/output/{finding_id}.sarif`, parses `properties.status` (`"DISMISSED"`, `"VERIFIED"`, `"OPEN"`, normalizing `"FALSE_POSITIVE"` to `"DISMISSED"`, or `"ERROR"` on missing/invalid SARIF per [Verify](../verify/spec.md)), and exposes `dismiss_reason`.
+- **SARIF Splitting, Verification Resolution & Bounds Enforcement**: `find()` evaluates `receipt.status` and `receipt.exit_code` **before** reading `runner.log`, avoiding up to 10 MB reads on failed scans and never embedding raw `runner.log` text inside `LauncherError`. Instead, `find()` raises `LauncherError` carrying a single-line sanitized summary derived from `receipt.error` (preserving any recognized canonical `<source>:` prefix at the start of the message via `codemender.log_format.format_source_error` so downstream callers extract the error source uniformly from the exception string) or a static fallback directing operators to CI logs or `cm-logs/`. On success, `find()` verifies `report.sarif` does not exceed 10 MB before parsing, splitting multi-finding reports via `codemender.sarif.SarifDocument.from_json()` / `to_findings()`. `fix()` and `verify()` deduplicate `finding_ids` preserving encounter order and sanitize with `^[a-zA-Z0-9_-]+\Z`. `verify()` guards against failed runs: if `receipt.status != "SUCCESS"`, SARIF parsing is skipped (yielding `status="ERROR"` and `ok=False`); on success, it resolves `receipt.artifacts.get("sarif")` falling back to `tasks/{task_id}/output/{finding_id}.sarif`, parses `properties.status` (`"DISMISSED"`, `"VERIFIED"`, `"OPEN"`, normalizing `"FALSE_POSITIVE"` to `"DISMISSED"`, or `"ERROR"` on missing/invalid SARIF per [Verify](../verify/spec.md)), and exposes `dismiss_reason`.
+- **Clean `fix` No-Fix Guard & Fail-Closed `ParallelResult`**: `is_clean_no_fix_receipt` is the single shared predicate across `launcher` and `repohost`, returning `True` only when a `fix` task receipt is present with `exit_code == 3` and `receipt.error is None`. `ParallelResult` delegates to that predicate so non-`fix` exit-`3` tasks, missing receipts, and exit-`3` receipts with a non-empty `receipt.error` fail closed and preserve their error string.
 
 ---
 
@@ -322,11 +325,15 @@ or Cloud Run execution eviction), `receipt.json` will not exist in the cache.
 To guarantee that `run_worker(task_id)` **always returns a valid `ExecutionReceipt`**
 ([REQ-0007](spec.md#req-0007)), `Launcher` provides a concrete
 Template Method that coordinates dispatch, receipt retrieval via `self.cache.get_receipt(task_id)`, and fail-closed fallback
-synthesis strictly on `ArtifactNotFoundError` or `ArtifactIntegrityError` via `self.cache.put_receipt(task_id, fallback)` (preserving valid `0`/`2`/`3`/`130`/`143` receipts and `receipt.artifacts`, and attaching recovered crash diagnostics per [Distributed Execution and Transit REQ-0004](../../systems/distributed-execution-and-transit/spec.md#req-0004)):
+synthesis on missing, unreadable, inconsistent, or invalid receipts via `self.cache.put_receipt(task_id, fallback)` (preserving valid `0`/`2`/`3`/`130`/`143` receipts and `receipt.artifacts`, and attaching recovered crash diagnostics per [Distributed Execution and Transit REQ-0004](../../systems/distributed-execution-and-transit/spec.md#req-0004)):
 
 - **Preemption Equivalence**: When host container execution times out with exit code `124`, the worker inside the container may be preempted with `SIGTERM` and successfully write an `ExecutionReceipt` with `exit_code == 143` and `status == "FAILURE"` before shutting down. `run_worker()` accepts this preemption receipt as valid, mapping the outcome to timeout preemption rather than discarding it as an exit code mismatch.
-- **Fail-Closed Fallback Synthesis**: If `receipt.json` is missing or corrupted, `run_worker()` synthesizes a fallback receipt with `status="FAILURE"`, assigning exit code `124` on timeout or the process exit code, and populating `artifacts["log"] = f"tasks/{task_id}/output/runner.log"` if `runner.log` exists in the cache.
-- **Stderr-Only `runner.log` Failure Spill & Task Context**: Outer `stdout` stays clean ([ADR-0002](../../../../../adr/ADR-0002.md)). On unexpected failures or abnormal termination (including missing outputs or non-zero exits other than expected `fix` exit `3` `NO_FIX`), `Launcher` reads `tasks/{task_id}/output/runner.log` with `ArtifactCache.get_tail_bytes` capped at 64 KiB (`65,536` bytes) instead of an unbounded read, trims the result to the trailing `100` lines (aligning on an interior newline boundary after byte truncation via `codemender.log_format.align_truncated_tail`, or stripping leading UTF-8 continuation bytes `0x80`–`0xBF` matching `(b & 0xC0) == 0x80` when the tail contains no interior newline), and writes it atomically to `sys.stderr` wrapped in a header and footer showing `task_id` and the line count. `run_worker()` also scopes the active task logging context to `task_id` so concurrent host logs include `[task_id]`. Cleaning up raw-log fallback strings inside `LauncherError` is intentionally out of scope of this change.
+- **Source-Tagged Fail-Closed Fallback Synthesis**: If `receipt.json` is missing, unreadable, inconsistent, or corrupted, `run_worker()` synthesizes a fallback receipt with `status="FAILURE"`, exit code `124` on timeout or the process exit code (`1` when exit code was `0`), `artifacts["log"] = f"tasks/{task_id}/output/runner.log"` if `runner.log` exists in the cache, and a single-line source-prefixed `error` formatted with `codemender.log_format.format_source_error` (preserving an already-valid leading `<source>:` prefix when present):
+  - `"timeout"`: worker dispatch timed out or exited with code `124`.
+  - `"transit"`: dispatch raised `ArtifactCacheError`, or `cache.get_receipt(task_id)` raised an `ArtifactCacheError` other than `ArtifactNotFoundError` (e.g., `CacheTransientError`, `CachePermissionError`, `CacheConfigurationError`, `ArtifactIntegrityError`), recording both the receipt read error and worker exit code.
+  - `"runner"`: all other dispatch failures, missing receipts (`ArtifactNotFoundError`), `ValidationError`, exit-`0`-without-receipt, or inconsistent receipts.
+- **Single-Line Sanitized Error Logging**: Host CI `logger.*` records emitted by `Launcher` and its backends are neutralized centrally by `CodeMenderFormatter` ([RepoHost Design Decision 8](../repohost/design.md#decision-8)), while Layer 2 worker `runner.log` handlers opt out so raw native `cm` output (`std::` and multi-line tails) stays intact. Unexpected dispatch exceptions are logged via `codemender.log_format.log_sanitized_exception` as a single-line `ERROR` summary with traceback detail emitted strictly at `DEBUG`. Explicit `sanitize_log_error` calls in `Launcher` remain only at the `LauncherError` boundary (synthesized fallback receipt errors use `format_source_error`, which bounds single-line text without neutralizing `::`/`##[` inside JSON receipts).
+- **Stderr-Only `runner.log` Failure Spill & Task Context**: Outer `stdout` stays clean ([ADR-0002](../../../../../adr/ADR-0002.md)). On unexpected failures or abnormal termination (any non-zero exit where `is_clean_no_fix_receipt` is `False`, so failed `fix` exit-`3` receipts carrying a non-empty `receipt.error` do spill), `Launcher` reads `tasks/{task_id}/output/runner.log` with `ArtifactCache.get_tail_bytes` capped at 64 KiB (`65,536` bytes) instead of an unbounded read, trims the result to the trailing `100` lines (aligning on an interior newline boundary after byte truncation via `codemender.log_format.align_truncated_tail`, or avoiding mid-UTF-8-character splits when no interior newline is present), and writes it atomically to `sys.stderr` wrapped in a header and footer showing `task_id` and the line count. Raw tool output lines inside the spilled tail are left untouched so compiler and language diagnostics (such as `std::`) remain readable. `run_worker()` also scopes the active task logging context to `task_id` so concurrent host logs include `[task_id]`.
 
 ```python
 def run_worker(
@@ -335,51 +342,17 @@ def run_worker(
     timeout_seconds: int | None = None,
 ) -> ExecutionReceipt:
   """Executes worker task and guarantees an ExecutionReceipt return."""
-  start_iso = datetime.now(timezone.utc).isoformat()
-  command = "unknown"
-  try:
-    command = self.cache.get_manifest(task_id).command
-  except Exception:
-    pass
-
-  exit_code = self._dispatch_worker(task_id, timeout_seconds=timeout_seconds)
-
-  # Check for receipt written by cm-worker (preserves valid 0/2/3/130/143 receipts & artifacts)
-  try:
-    receipt = self.cache.get_receipt(task_id)
-    # Preemption equivalence: host timeout (124) accepts worker SIGTERM preemption (143)
-    if exit_code == 124 and receipt.exit_code == 143:
-      pass
-    if receipt.status != "SUCCESS":
-      self._spill_runner_log(task_id)
+  with task_log_context(task_id):
+    # Dispatch via _dispatch_worker, logging unexpected exceptions via
+    # log_sanitized_exception (single-line ERROR; DEBUG-only traceback).
+    # Read receipt via cache.get_receipt(task_id), validating consistency
+    # (including 124 -> 143 preemption equivalence).
+    # If missing/unreadable/inconsistent, synthesize a source-prefixed fallback
+    # receipt ("timeout", "transit", or "runner") and write it back to cache.
+    if receipt.exit_code != 0 and not is_clean_no_fix_receipt(receipt):
+      # Spill bounded 64 KiB / 100-line runner.log tail atomically to stderr.
+      ...
     return receipt
-  except (ArtifactNotFoundError, ArtifactIntegrityError) as exc:
-    now_iso = datetime.now(timezone.utc).isoformat()
-    log_key = f"tasks/{task_id}/output/runner.log"
-    artifacts: dict[str, str] = {}
-    try:
-      self.cache.get_bytes(log_key)
-      artifacts["log"] = log_key
-    except ArtifactCacheError:
-      pass
-    fallback = ExecutionReceipt(
-        status="FAILURE",
-        exit_code=exit_code if exit_code != 0 else 1,
-        command=command,
-        task_id=task_id,
-        started_at=start_iso,
-        completed_at=now_iso,
-        duration_seconds=0.0,
-        finding_count=0,
-        artifacts=artifacts,
-        error=f"Worker terminated without valid receipt (exit code {exit_code}): {exc}",
-    )
-    try:
-      self.cache.put_receipt(task_id, fallback)
-    except Exception:
-      pass
-    self._spill_runner_log(task_id)
-    return fallback
 ```
 
 ---
@@ -454,6 +427,7 @@ sequenceDiagram
 3. **Guaranteed Interruption Teardown**: Wraps generator iteration in `try...finally`
    to ensure `self.stop()` is called if iteration stops early (e.g. `GeneratorExit`,
    cancellation, or exception).
+4. **Exit-3 Error Preservation & Sanitized Exception Handling**: Each task preserves `receipt.error` on any non-clean exit-`3` outcome (delegating to `is_clean_no_fix_receipt` so only `fix` tasks with `receipt.error is None` yield an empty error). If an unexpected exception escapes a worker task, `run_parallel()` logs it via `log_sanitized_exception` (single-line `ERROR`, `DEBUG`-only traceback) and yields a `ParallelResult` whose `error` is tagged with `format_source_error("runner", ...)`.
 
 ---
 
@@ -531,7 +505,7 @@ following 1:1 module-to-test co-location:
    - Verify `ensure_repo_snapshot()` caching behavior (re-validating on `HEAD` and `base_commit_sha` shifts), Git bundle creation (`shared/repo.bundle`),
      differential ref inclusion (`HEAD` and `base_ref`), `git merge-base` shallow-clone rejection, and scrubbed `git` subprocess allowlist.
    - Verify `find()` orchestration, 10 MB maximum SARIF size limit enforcement, SARIF splitting via `SarifDocument.to_findings()`,
-     and `FindOutcome` construction.
+     `LauncherError` omission of raw `runner.log` while preserving leading `<source>:` prefixes, and `FindOutcome` construction.
    - Verify `fix()` and `verify()` generator streaming, completion-order yielding,
      dual selection modes (Explicit IDs vs. `shard=(K, N)`), encounter-order `finding_ids` deduplication,
      `^[a-zA-Z0-9_-]+\Z` regex validation (rejecting trailing newlines), `verify` SARIF path/normalization
@@ -540,9 +514,10 @@ following 1:1 module-to-test co-location:
      yield zero items and exit cleanly.
    - Verify that invalid shard slices (`K > N` or `K < 1`) raise `ValidationError`.
    - Verify context manager protocol (`__enter__` and `__exit__`).
-   - Verify fail-closed fallback `ExecutionReceipt` synthesis (`124` on timeout, `137` on OOM, missing receipt),
+   - Verify fail-closed fallback `ExecutionReceipt` synthesis (`timeout:` on `124`/timeout, `transit:` on cache dispatch or non-`ArtifactNotFoundError` receipt read errors, `runner:` on OOM/crash/missing receipt),
      preemption equivalence (accepting worker exit `143` preemption receipt on host exit `124` timeout),
-     and `stderr`-only `runner.log` failure spill via `get_tail_bytes` capped at 64 KiB and `100` lines (excluding `fix` exit `3`), `log_level` validation and propagation into `RunManifest.log_level`, and `[task_id]` logging context in `run_worker()`.
+     fail-closed exit-`3` error preservation (including non-`fix` tasks and missing receipts), single-line sanitized error logging with `DEBUG`-only sanitized tracebacks,
+     and `stderr`-only `runner.log` failure spill via `get_tail_bytes` capped at 64 KiB and `100` lines (suppressing spill only on clean `fix` exit `3` with `receipt.error is None`), `log_level` validation and propagation into `RunManifest.log_level`, and `[task_id]` logging context in `run_worker()`.
 2. **`local/test_local_docker.py` (Local Docker Backend Tests, co-located with `local_docker.py`; transitional `local/test_launcher.py`)**:
    - Verify `docker run` command formulation (`--cache-uri file:///cache --task-id <id>`).
    - Assert single `-v <host_cache_dir>:/cache` bind mount, optional read-only `/creds`,

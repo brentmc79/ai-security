@@ -95,7 +95,9 @@ from urllib.parse import urlparse
 
 from codemender.cm import Finding
 from codemender.log_format import (
+    log_sanitized_exception,
     parse_log_level,
+    sanitize_log_error,
     scoped_stderr_logging,
 )
 from codemender.runner.commands.find_diff import (
@@ -194,6 +196,12 @@ def _parse_log_level(env: Mapping[str, str]) -> str:
     return parse_log_level(env.get("CODEMENDER_LOG_LEVEL"))
   except ValueError as e:
     raise ValueError(f"CODEMENDER_LOG_LEVEL: {e}") from e
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+def _emit_annotation(level: str, message: str) -> None:
+  """Emits a single-line sanitized GitHub Actions workflow annotation."""
+  print(f"::{level}::{sanitize_log_error(message)}")
 
 
 def _emit_preflight_should_not_run(
@@ -449,128 +457,149 @@ def main(
   try:
     log_level = _parse_log_level(env)
   except ValueError as e:
-    print(f"::error::{e}")
+    _emit_annotation("error", str(e))
     if is_preflight:
       _emit_preflight_should_not_run(env, host)
     return 1
 
   with scoped_stderr_logging(log_level):
-    if is_preflight:
-      return run_preflight(env, host=host)
+    try:
+      if is_preflight:
+        return run_preflight(env, host=host)
 
-    creds_path = (
-        env.get("GOOGLE_GHA_CREDS_PATH")
-        or env.get("GOOGLE_APPLICATION_CREDENTIALS")
-        or ""
-    ).strip()
-    # google-github-actions/auth@v2 writes external-account ADC JSON as 0600
-    # owned by the host runner UID; widen to 0644 (never following symlinks) so
-    # bind-mounted local Docker containers can read it under gVisor.
-    if creds_path and os.path.isfile(creds_path) and not os.path.islink(
-        creds_path
-    ):
-      try:
-        os.chmod(creds_path, 0o644)
-      except OSError:
-        pass
+      creds_path = (
+          env.get("GOOGLE_GHA_CREDS_PATH")
+          or env.get("GOOGLE_APPLICATION_CREDENTIALS")
+          or ""
+      ).strip()
+      # google-github-actions/auth@v2 writes external-account ADC JSON as 0600
+      # owned by the host runner UID; widen to 0644 (never following symlinks)
+      # so bind-mounted local Docker containers can read it under gVisor.
+      if creds_path and os.path.isfile(creds_path) and not os.path.islink(
+          creds_path
+      ):
+        try:
+          os.chmod(creds_path, 0o644)
+        except OSError:
+          pass
 
-    event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
-    if event_name not in _PR_EVENTS:
-      print(
-          f"::notice::CodeMender: event {event_name!r} is not handled yet;"
-          " skipping."
-      )
-      return 0
+      event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
+      if event_name not in _PR_EVENTS:
+        _emit_annotation(
+            "notice",
+            f"CodeMender: event {event_name!r} is not handled yet; skipping.",
+        )
+        return 0
 
-    for required in ("GITHUB_EVENT_PATH", "GITHUB_REPOSITORY", "GITHUB_TOKEN"):
-      if not (env.get(required) or "").strip():
-        print(f"::error::Missing required environment variable {required}.")
+      for required in (
+          "GITHUB_EVENT_PATH",
+          "GITHUB_REPOSITORY",
+          "GITHUB_TOKEN",
+      ):
+        if not (env.get(required) or "").strip():
+          _emit_annotation(
+              "error", f"Missing required environment variable {required}."
+          )
+          return 1
+
+      backend = (env.get("CODEMENDER_BACKEND") or "cloudrun").strip().lower()
+      if backend == "cloud_run":
+        backend = "cloudrun"
+      if backend not in ("local", "cloudrun"):
+        _emit_annotation("error", f"Unsupported CODEMENDER_BACKEND: {backend!r}.")
         return 1
 
-    backend = (env.get("CODEMENDER_BACKEND") or "cloudrun").strip().lower()
-    if backend == "cloud_run":
-      backend = "cloudrun"
-    if backend not in ("local", "cloudrun"):
-      print(f"::error::Unsupported CODEMENDER_BACKEND: {backend!r}.")
-      return 1
+      src_workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
+      if not src_workspace or not os.path.isdir(src_workspace):
+        _emit_annotation(
+            "error",
+            f"GITHUB_WORKSPACE {src_workspace!r} does not exist or is not a"
+            " directory.",
+        )
+        return 1
 
-    src_workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
-    if not src_workspace or not os.path.isdir(src_workspace):
-      print(
-          f"::error::GITHUB_WORKSPACE {src_workspace!r} does not exist or is"
-          " not a directory."
-      )
-      return 1
+      try:
+        _parse_diff_workers(env)
+      except ValueError as e:
+        _emit_annotation("error", str(e))
+        return 1
 
-    try:
-      _parse_diff_workers(env)
-    except ValueError as e:
-      print(f"::error::{e}")
-      return 1
+      try:
+        with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+          event = json.load(f)
+        if not isinstance(event, dict):
+          raise ValueError("GitHub event payload must be a JSON object.")
+      except (OSError, ValueError) as e:
+        _emit_annotation("error", f"Failed to load GITHUB_EVENT_PATH: {e}")
+        return 1
 
-    try:
-      with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
-        event = json.load(f)
-      if not isinstance(event, dict):
-        raise ValueError("GitHub event payload must be a JSON object.")
-    except (OSError, ValueError) as e:
-      print(f"::error::Failed to load GITHUB_EVENT_PATH: {e}")
-      return 1
+      if host is None:
+        host = create_repo_host(env, event=event)
+      if store is None:
+        store = create_artifact_store(env, event=event)
 
-    if host is None:
-      host = create_repo_host(env, event=event)
-    if store is None:
-      store = create_artifact_store(env, event=event)
+      resolved_parallel = max_parallel_fixes(env)
+      out_dir = (env.get("CODEMENDER_OUT_DIR") or "").strip() or None
+      ephemeral_cache_dir: Optional[str] = None
+      try:
+        resolved_launcher = launcher
+        if resolved_launcher is None:
+          if backend == "local":
+            ephemeral_cache_dir = tempfile.mkdtemp(
+                prefix="codemender-cache-",
+                dir=(env.get("RUNNER_TEMP") or "").strip() or None,
+            )
+          try:
+            resolved_launcher = create_launcher(
+                env,
+                event=event,
+                local_cache_dir=ephemeral_cache_dir,
+                creds_file=creds_path or None,
+                max_parallel=resolved_parallel,
+            )
+          except (ArtifactCacheError, ImportError, ValueError) as e:
+            _emit_annotation("error", str(e))
+            return 1
+          if backend == "local" and hasattr(resolved_launcher, "runtime"):
+            _emit_annotation(
+                "notice",
+                f"cm-runner container runtime: {resolved_launcher.runtime}",
+            )
 
-    resolved_parallel = max_parallel_fixes(env)
-    out_dir = (env.get("CODEMENDER_OUT_DIR") or "").strip() or None
-    ephemeral_cache_dir: Optional[str] = None
-    try:
-      resolved_launcher = launcher
-      if resolved_launcher is None:
-        if backend == "local":
-          ephemeral_cache_dir = tempfile.mkdtemp(
-              prefix="codemender-cache-",
-              dir=(env.get("RUNNER_TEMP") or "").strip() or None,
-          )
-        try:
-          resolved_launcher = create_launcher(
+        if event_name == "pull_request_review_comment":
+          return run_verify(
+              event,
               env,
-              event=event,
-              local_cache_dir=ephemeral_cache_dir,
-              creds_file=creds_path or None,
-              max_parallel=resolved_parallel,
+              resolved_launcher,
+              out_dir=out_dir,
+              host=host,
+              store=store,
           )
-        except (ArtifactCacheError, ImportError, ValueError) as e:
-          print(f"::error::{e}")
-          return 1
-        if backend == "local" and hasattr(resolved_launcher, "runtime"):
-          print(
-              "::notice::cm-runner container runtime:"
-              f" {resolved_launcher.runtime}"
-          )
-
-      if event_name == "pull_request_review_comment":
-        return run_verify(
+        return run_pr(
             event,
             env,
             resolved_launcher,
             out_dir=out_dir,
             host=host,
             store=store,
+            max_parallel=resolved_parallel,
         )
-      return run_pr(
-          event,
-          env,
-          resolved_launcher,
-          out_dir=out_dir,
-          host=host,
-          store=store,
-          max_parallel=resolved_parallel,
+      finally:
+        if ephemeral_cache_dir:
+          shutil.rmtree(ephemeral_cache_dir, ignore_errors=True)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      log_sanitized_exception(
+          logger,
+          f"Unexpected {type(exc).__name__} in cm-github",
+          exc,
+          max_traceback_length=2000,
       )
-    finally:
-      if ephemeral_cache_dir:
-        shutil.rmtree(ephemeral_cache_dir, ignore_errors=True)
+      _emit_annotation(
+          "error", f"Unexpected {type(exc).__name__} in cm-github: {exc}"
+      )
+      if is_preflight:
+        _emit_preflight_should_not_run(env, host)
+      return 1
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0002
@@ -591,21 +620,23 @@ def run_pr(
   """Runs `find-diff` on a `pull_request` event and orchestrates fixes."""
   workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
   if not workspace or not os.path.isdir(workspace):
-    print(
-        f"::error::GITHUB_WORKSPACE {workspace!r} does not exist or is not"
-        " a directory."
+    _emit_annotation(
+        "error",
+        f"GITHUB_WORKSPACE {workspace!r} does not exist or is not a directory.",
     )
     return 1
 
   try:
     diff_workers = _parse_diff_workers(env)
   except ValueError as e:
-    print(f"::error::{e}")
+    _emit_annotation("error", str(e))
     return 1
 
   fork = is_fork_pr(event)
   if fork:
-    print("::notice::Fork PR: running with the repository's fork-PR settings.")
+    _emit_annotation(
+        "notice", "Fork PR: running with the repository's fork-PR settings."
+    )
 
   resolved_parallel = (
       max_parallel if max_parallel is not None else max_parallel_fixes(env)
@@ -631,23 +662,26 @@ def run_pr(
       outcome = workflow.run_find()
   except KeyboardInterrupt:
     workflow.cancel()
-    print("::warning::CodeMender scan was cancelled or timed out.")
+    _emit_annotation("warning", "CodeMender scan was cancelled or timed out.")
     return 1
   except RepoHostError as e:
-    print(f"::error::GitHub API error during CodeMender scan: {e}")
+    _emit_annotation(
+        "error", f"GitHub API error during CodeMender scan: {e}"
+    )
     if fork:
-      print(
-          "::error::This is a fork PR. Ask a repository or organization admin"
-          " to enable 'Send write tokens to workflows from pull requests'"
-          " (Settings > Actions > General > Fork pull request workflows)."
+      _emit_annotation(
+          "error",
+          "This is a fork PR. Ask a repository or organization admin to enable"
+          " 'Send write tokens to workflows from pull requests' (Settings >"
+          " Actions > General > Fork pull request workflows).",
       )
     return 1
   finally:
     workflow.export_artifacts(resolved_out)
 
   if outcome.status == FindStatus.ERROR:
-    err_detail = outcome.error or "unknown error"
-    print(f"::error::CodeMender scan failed: {err_detail}")
+    err_detail = (outcome.error or "").strip() or "unknown error"
+    _emit_annotation("error", f"CodeMender scan failed: {err_detail}")
     return 1
   return 0
 
@@ -759,9 +793,10 @@ def _verify_pr_base_commit(env: Mapping[str, str]) -> bool:
     return True
 
   if not _HEX_SHA_RE.match(base_sha):
-    print(
-        f"::error::Invalid base commit SHA {base_sha!r}; expected a 40-64"
-        " character hexadecimal commit hash."
+    _emit_annotation(
+        "error",
+        f"Invalid base commit SHA {base_sha!r}; expected a 40-64 character"
+        " hexadecimal commit hash.",
     )
     return False
 
@@ -793,9 +828,10 @@ def _verify_pr_base_commit(env: Mapping[str, str]) -> bool:
   except OSError:
     pass
 
-  print(
-      f"::error::Base commit {base_sha} is not present in the local checkout."
-      " Set 'fetch-depth: 0' on actions/checkout."
+  _emit_annotation(
+      "error",
+      f"Base commit {base_sha} is not present in the local checkout. Set"
+      " 'fetch-depth: 0' on actions/checkout.",
   )
   return False
 
@@ -814,7 +850,7 @@ def run_preflight(
     try:
       _parse_diff_workers(env)
     except ValueError as e:
-      print(f"::error::{e}")
+      _emit_annotation("error", str(e))
       resolved_host.emit_ci_outputs({"should_run": "false"})
       return 1
     if not _verify_pr_base_commit(env):
@@ -869,9 +905,10 @@ def run_preflight(
       or is_bot_comment(comment_map)
       or assoc not in ALLOWED_VERIFY_ASSOCIATIONS
   ):
-    print(
-        f"::notice::Pre-flight skip: action={action!r}, assoc={assoc!r},"
-        f" pr_number={pr_number}, parent_id={parent_id}."
+    _emit_annotation(
+        "notice",
+        f"Pre-flight skip: action={action!r}, assoc={assoc!r},"
+        f" pr_number={pr_number}, parent_id={parent_id}.",
     )
     resolved_host.emit_ci_outputs({"should_run": "false"})
     return 0
@@ -886,7 +923,7 @@ def run_preflight(
   )
   outcome = workflow.run_preflight(trigger)
   if not outcome.should_run:
-    print(f"::notice::Pre-flight skip: {outcome.reason}")
+    _emit_annotation("notice", f"Pre-flight skip: {outcome.reason}")
   return 0
 
 
@@ -911,30 +948,34 @@ def run_verify(
   pr_number = _safe_int(pr_map.get("number"))
   parent_id = _safe_int(comment_map.get("in_reply_to_id"))
   if pr_number <= 0 or parent_id <= 0:
-    print(
-        "::error::Event payload is missing pull_request.number or"
-        " comment.in_reply_to_id."
+    _emit_annotation(
+        "error",
+        "Event payload is missing pull_request.number or"
+        " comment.in_reply_to_id.",
     )
     return 1
 
   workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
   if not workspace or not os.path.isdir(workspace):
-    print(
-        f"::error::GITHUB_WORKSPACE {workspace!r} does not exist or is not"
-        " a directory."
+    _emit_annotation(
+        "error",
+        f"GITHUB_WORKSPACE {workspace!r} does not exist or is not a directory.",
     )
     return 1
 
   try:
     finding_id = _resolve_parent_finding_id(host, str(parent_id))
   except RepoHostError as e:
-    print(
-        f"::error::GitHub API error inspecting parent comment {parent_id}: {e}"
+    _emit_annotation(
+        "error",
+        f"GitHub API error inspecting parent comment {parent_id}: {e}",
     )
     return 1
 
   if not finding_id:
-    print("::error::Parent comment is not a CodeMender fix comment.")
+    _emit_annotation(
+        "error", "Parent comment is not a CodeMender fix comment."
+    )
     return 1
 
   resolved_store = (
@@ -963,7 +1004,9 @@ def run_verify(
       )
   except KeyboardInterrupt:
     launcher.stop()
-    print("::warning::CodeMender verification was cancelled or timed out.")
+    _emit_annotation(
+        "warning", "CodeMender verification was cancelled or timed out."
+    )
     cancel_body = (
         f"{verify_tag('failed', finding_id)}\n"
         + verify_reply_renderer(finding_id, VerifyReplyStatus.CANCELLED)
@@ -985,17 +1028,21 @@ def run_verify(
       pass
     return 0 if reply_posted else 1
   except RepoHostError as e:
-    print(f"::error::GitHub API error during CodeMender verification: {e}")
+    _emit_annotation(
+        "error", f"GitHub API error during CodeMender verification: {e}"
+    )
     return 1
   finally:
     workflow.export_artifacts(resolved_out)
 
   if not outcome.ok:
-    err_detail = outcome.error or f"status={outcome.status}"
+    err_detail = (outcome.error or "").strip() or f"status={outcome.status}"
     if outcome.reply_posted:
-      print(f"::warning::CodeMender verification failed: {err_detail}")
+      _emit_annotation(
+          "warning", f"CodeMender verification failed: {err_detail}"
+      )
       return 0
-    print(f"::error::CodeMender verification failed: {err_detail}")
+    _emit_annotation("error", f"CodeMender verification failed: {err_detail}")
     return 1
   return 0
 
@@ -1046,9 +1093,10 @@ def max_parallel_fixes(env: Mapping[str, str]) -> int:
   except ValueError:
     value = 0
   if value < 1:
-    print(
-        f"::warning::Invalid max_parallel_fixes {raw!r}; using default"
-        f" {DEFAULT_MAX_PARALLEL_FIXES}."
+    _emit_annotation(
+        "warning",
+        f"Invalid max_parallel_fixes {raw!r}; using default"
+        f" {DEFAULT_MAX_PARALLEL_FIXES}.",
     )
     return DEFAULT_MAX_PARALLEL_FIXES
   return value

@@ -33,7 +33,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Self
 
@@ -85,6 +85,17 @@ _INT_RE = re.compile(r"^[+-]?[0-9]+\Z")
 
 class GitLabConfigError(RepoHostError):
   """Raised when `cm-gitlab` configuration, CLI flags, or WIF setup fails."""
+
+  def __init__(
+      self, message: str = "", *, errors: Sequence[str] = ()
+  ) -> None:
+    items = tuple(errors)
+    if not message and items:
+      message = items[0] if len(items) == 1 else "; ".join(items)
+    elif message and not items:
+      items = (message,)
+    self.errors: tuple[str, ...] = items
+    super().__init__(message)
 
 
 # --- CI variable validation helpers ---
@@ -316,8 +327,7 @@ class GitLabRunnerConfig:
         _parse_optional_vars(source, errors)
     )
     if errors:
-      msg = errors[0] if len(errors) == 1 else "\n  - " + "\n  - ".join(errors)
-      raise GitLabConfigError(msg)
+      raise GitLabConfigError(errors=errors)
     return cls(
         gcp_project_id=gcp_project,
         gcp_wif_provider=wif_provider,

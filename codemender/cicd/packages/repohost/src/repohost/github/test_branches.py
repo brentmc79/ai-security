@@ -16,10 +16,13 @@
 
 """Unit tests for repohost.github.branches module."""
 
+import contextlib
+import io
 import re
 import unittest
 from unittest.mock import MagicMock, patch
 
+from codemender.log_format import scoped_stderr_logging
 import repohost.github as github_pkg
 from repohost.github import branches
 from repohost.github import client
@@ -693,6 +696,81 @@ class TestStickyCommentAndDedup(unittest.TestCase):
     self.assertIn("core.hooksPath=/dev/null", cmd)
     self.assertIn("core.fsmonitor=false", cmd)
     self.assertIn("--end-of-options", cmd)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_branches_logs_inherit_formatter_neutralization(self):
+    poisoned = "boom\n::error::injected\n##[error]pwn"
+    stderr_buf = io.StringIO()
+    with (
+        contextlib.redirect_stderr(stderr_buf),
+        scoped_stderr_logging("info"),
+    ):
+      # Validation error log (branches.py:231).
+      self.assertFalse(
+          delete_remote_branch(
+              "https://github.com/org/repo.git",
+              "tok",
+              f"codemender/{poisoned}",
+          )
+      )
+      # Git CLI fallback exception log (branches.py:271).
+      with (
+          patch(
+              "repohost.github.branches._delete_branch_via_api",
+              return_value=False,
+          ),
+          patch(
+              "repohost.github.branches.run_command",
+              side_effect=RuntimeError(poisoned),
+          ),
+      ):
+        self.assertFalse(
+            delete_remote_branch(
+                "https://github.com/org/repo.git",
+                "tok",
+                "codemender/fix-1",
+            )
+        )
+      # Commit status exception log (branches.py:585).
+      with patch(
+          "repohost.github.branches._post_commit_status_api",
+          side_effect=RuntimeError(poisoned),
+      ):
+        self.assertFalse(
+            post_commit_status(
+                "tok", "org", "repo", "a" * 40, "error", "desc"
+            )
+        )
+      # Suggestion review exception log (branches.py:893).
+      with patch(
+          "repohost.github.branches._create_pr_review_api",
+          side_effect=RuntimeError(poisoned),
+      ):
+        self.assertIsNone(
+            create_pr_review_with_suggestions(
+                "tok",
+                "org",
+                "repo",
+                7,
+                "a" * 40,
+                "body",
+                [{"path": "app.py", "line": 1, "side": "RIGHT", "body": "fix"}],
+            )
+        )
+
+    output = stderr_buf.getvalue()
+    lines = [ln for ln in output.splitlines() if ln]
+    self.assertEqual(len(lines), 4)
+    self.assertNotIn("::error::injected", output)
+    self.assertNotIn("##[error]", output)
+    for line in lines:
+      self.assertRegex(
+          line,
+          r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+          r"\[(?:ERROR|WARNING)\] repohost\.github\.branches ",
+      )
+      self.assertIn(": :error: :injected", line)
+      self.assertIn("# #[error]pwn", line)
 
 
 if __name__ == "__main__":

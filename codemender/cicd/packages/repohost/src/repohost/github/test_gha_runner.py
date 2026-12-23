@@ -64,7 +64,7 @@ from codemender.log_format import (  # pylint: disable=g-import-not-at-top
     restore_log_levels,
     snapshot_log_levels,
 )
-from launcher.base import Launcher  # pylint: disable=g-import-not-at-top
+from launcher.base import Launcher, LauncherError  # pylint: disable=g-import-not-at-top
 from launcher.cache import (  # pylint: disable=g-import-not-at-top
     ExecutionReceipt,
     LocalArtifactCache,
@@ -633,6 +633,46 @@ class TestRunPr(unittest.TestCase):
         (out_dir / "cm-logs" / "tasks" / "fix-stale-999").exists()
     )
 
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_run_pr_sanitizes_newlines_and_workflow_commands_in_annotations(self):
+    # 1. Launcher failure error payload
+    launcher = _SimulatedLauncher(
+        self._cache,
+        raise_on_find=LauncherError("boom\n::error::injected\n##[error]pwn"),
+    )
+    buf = io.StringIO()
+    with patch("sys.stdout", buf):
+      rc = gha_runner.run_pr(self._event, self._env, launcher, host=self._host)
+    self.assertEqual(rc, 1)
+    lines = [ln for ln in buf.getvalue().splitlines() if ln]
+    self.assertEqual(len(lines), 1)
+    self.assertTrue(lines[0].startswith("::error::CodeMender scan failed: "))
+    self.assertNotIn("::error::injected", lines[0])
+    self.assertNotIn("##[error]", lines[0])
+    self.assertIn(": :error: :injected", lines[0])
+    self.assertIn("# #[error]pwn", lines[0])
+
+    # 2. RepoHostError payload during scan
+    host_err = _in_memory_host(self._event)
+    host_err.upsert_summary = MagicMock(
+        side_effect=RepoHostError("api fail\n::warning::spoof\n##[warning]bad")
+    )
+    buf2 = io.StringIO()
+    with patch("sys.stdout", buf2):
+      rc2 = gha_runner.run_pr(
+          self._event, self._env, _SimulatedLauncher(self._cache), host=host_err
+      )
+    self.assertEqual(rc2, 1)
+    lines2 = [ln for ln in buf2.getvalue().splitlines() if ln]
+    self.assertEqual(len(lines2), 1)
+    self.assertTrue(
+        lines2[0].startswith("::error::GitHub API error during CodeMender scan:")
+    )
+    self.assertNotIn("::warning::spoof", lines2[0])
+    self.assertNotIn("##[warning]", lines2[0])
+    self.assertIn(": :warning: :spoof", lines2[0])
+    self.assertIn("# #[warning]bad", lines2[0])
+
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_failed_scan_still_exports_cm_logs_and_find_receipt(self):
     launcher = _SimulatedLauncher(
@@ -908,8 +948,20 @@ class TestMain(unittest.TestCase):
     self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
     self.assertEqual(list(root.handlers), handlers_before)
 
-    with patch.object(gha_runner, "run_pr", side_effect=RuntimeError("boom")):
-      with self.assertRaisesRegex(RuntimeError, "boom"):
+    with (
+        patch.object(gha_runner, "run_pr", side_effect=RuntimeError("boom")),
+        patch("sys.stdout", io.StringIO()),
+        patch("sys.stderr", io.StringIO()),
+    ):
+      rc_err = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[]
+      )
+    self.assertEqual(rc_err, 1)
+    self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
+    self.assertEqual(list(root.handlers), handlers_before)
+
+    with patch.object(gha_runner, "run_pr", side_effect=KeyboardInterrupt()):
+      with self.assertRaises(KeyboardInterrupt):
         gha_runner.main(self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[])
     self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
     self.assertEqual(list(root.handlers), handlers_before)
@@ -1204,6 +1256,117 @@ class TestMain(unittest.TestCase):
           else:
             self.assertIsInstance(launcher, CloudRunLauncher)
             self.assertEqual(launcher.client.config.team_id, expected)
+
+  @patch.object(gha_runner, "run_pr")
+  def test_main_sanitizes_validation_error_annotations(self, mock_run_pr):
+    for label, overrides in (
+        ("bad_log_level", {"CODEMENDER_LOG_LEVEL": "bad\n::error::inj\n##[error]x"}),
+        ("bad_backend", {"CODEMENDER_BACKEND": "bad\n::warning::inj\n##[warning]x"}),
+    ):
+      with self.subTest(case=label):
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+          rc = gha_runner.main(self._env(**overrides), argv=[])
+        self.assertEqual(rc, 1)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::error::"))
+        self.assertNotIn("::error::inj", lines[0])
+        self.assertNotIn("::warning::inj", lines[0])
+        self.assertNotIn("##[error]", lines[0])
+        self.assertNotIn("##[warning]", lines[0])
+    mock_run_pr.assert_not_called()
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_main_sanitizes_unexpected_exceptions_without_multiline_traceback(
+      self,
+  ):
+    poisoned = "boom\n::error::injected\n##[error]pwn"
+
+    # 1. Default INFO verbosity: sanitized ERROR + ::error:: annotation, no TB.
+    stdout_info = io.StringIO()
+    stderr_info = io.StringIO()
+    with (
+        patch.object(
+            gha_runner, "run_pr", side_effect=RuntimeError(poisoned)
+        ),
+        patch("sys.stdout", stdout_info),
+        patch("sys.stderr", stderr_info),
+    ):
+      rc = gha_runner.main(self._env(CODEMENDER_LOG_LEVEL="info"), argv=[])
+    self.assertEqual(rc, 1)
+    out_lines = [ln for ln in stdout_info.getvalue().splitlines() if ln]
+    error_annotations = [ln for ln in out_lines if ln.startswith("::error::")]
+    self.assertEqual(len(error_annotations), 1)
+    self.assertTrue(
+        error_annotations[0].startswith(
+            "::error::Unexpected RuntimeError in cm-github:"
+        )
+    )
+    self.assertNotIn("::error::injected", stdout_info.getvalue())
+    self.assertNotIn("##[error]", stdout_info.getvalue())
+    self.assertIn(": :error: :injected", error_annotations[0])
+    self.assertIn("# #[error]pwn", error_annotations[0])
+    for line in out_lines:
+      self.assertRegex(line, r"^::(?:error|warning|notice)::")
+
+    err_lines = [ln for ln in stderr_info.getvalue().splitlines() if ln]
+    error_records = [ln for ln in err_lines if "[ERROR]" in ln]
+    self.assertEqual(len(error_records), 1)
+    self.assertIn("Unexpected RuntimeError in cm-github:", error_records[0])
+    self.assertIn(": :error: :injected", error_records[0])
+    self.assertIn("# #[error]pwn", error_records[0])
+    self.assertNotIn("::error::injected", stderr_info.getvalue())
+    self.assertNotIn("##[error]", stderr_info.getvalue())
+    self.assertNotIn("Traceback", stderr_info.getvalue())
+
+    # 2. DEBUG verbosity: single-line sanitized DEBUG traceback, no raw TB.
+    stdout_dbg = io.StringIO()
+    stderr_dbg = io.StringIO()
+    with (
+        patch.object(
+            gha_runner, "run_pr", side_effect=RuntimeError(poisoned)
+        ),
+        patch("sys.stdout", stdout_dbg),
+        patch("sys.stderr", stderr_dbg),
+    ):
+      rc_dbg = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[]
+      )
+    self.assertEqual(rc_dbg, 1)
+    self.assertNotIn("::error::injected", stderr_dbg.getvalue())
+    self.assertNotIn("##[error]", stderr_dbg.getvalue())
+    dbg_lines = [ln for ln in stderr_dbg.getvalue().splitlines() if ln]
+    tb_lines = [
+        ln for ln in dbg_lines if "[DEBUG]" in ln and "RuntimeError" in ln
+    ]
+    self.assertEqual(len(tb_lines), 1)
+    for line in dbg_lines:
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
+
+    # 3. Preflight unexpected exception fails closed with should_run=false.
+    host = InMemoryRepoHost()
+    stdout_pre = io.StringIO()
+    stderr_pre = io.StringIO()
+    with (
+        patch.object(
+            gha_runner, "run_preflight", side_effect=RuntimeError(poisoned)
+        ),
+        patch("sys.stdout", stdout_pre),
+        patch("sys.stderr", stderr_pre),
+    ):
+      rc_pre = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL="info"),
+          argv=["--preflight"],
+          host=host,
+      )
+    self.assertEqual(rc_pre, 1)
+    self.assertEqual(host.emitted_outputs.get("should_run"), "false")
+    self.assertTrue(
+        stdout_pre.getvalue().strip().startswith("::error::Unexpected")
+    )
+    self.assertNotIn("::error::injected", stdout_pre.getvalue())
+    self.assertNotIn("##[error]", stdout_pre.getvalue())
 
   @patch.object(gha_runner, "run_pr")
   def test_invalid_cm_team_id_fails_before_running(self, mock_run_pr):
@@ -1900,6 +2063,50 @@ class TestM3OnDemandVerify(unittest.TestCase):
           store=InMemoryArtifactStore(),
       )
     self.assertEqual(rc_reply_err, 1)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_run_verify_sanitizes_annotations_preserving_leading_marker(self):
+    event = self._write_event()
+    parent = Comment(
+        comment_id="100",
+        url="https://github.com/o/r/pull/7#discussion_r100",
+        finding_id=_FP_SAMPLE,
+        kind="suggestion",
+        body=f"{finding_tag(_FP_SAMPLE)}\nFix",
+        is_bot_comment=True,
+    )
+    poisoned_err = LauncherError("verify crash\n::error::inject\n##[error]bad")
+    for reply_ok, expected_prefix, expected_rc in (
+        (True, "::warning::CodeMender verification failed: ", 0),
+        (False, "::error::CodeMender verification failed: ", 1),
+    ):
+      with self.subTest(reply_ok=reply_ok):
+        host = _in_memory_host(event, existing_comments=[parent])
+        if not reply_ok:
+          host.reply_to_comment = MagicMock(
+              side_effect=RepoHostError("reply 500")
+          )
+        launcher = _SimulatedLauncher(self._cache)
+        buf = io.StringIO()
+        with (
+            patch.object(launcher, "verify", side_effect=poisoned_err),
+            patch("sys.stdout", buf),
+        ):
+          rc = gha_runner.run_verify(
+              event,
+              self._env(CODEMENDER_VERIFY_REPLY_ID="301"),
+              launcher,
+              host=host,
+              store=InMemoryArtifactStore(),
+          )
+        self.assertEqual(rc, expected_rc)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(expected_prefix))
+        self.assertNotIn("::error::inject", lines[0])
+        self.assertNotIn("##[error]", lines[0])
+        self.assertIn(": :error: :inject", lines[0])
+        self.assertIn("# #[error]bad", lines[0])
 
   def test_run_verify_cold_local_cache_stages_bundle_for_real_worker(self):
     """Real Worker run_task succeeds on cold LocalArtifactCache via #189."""

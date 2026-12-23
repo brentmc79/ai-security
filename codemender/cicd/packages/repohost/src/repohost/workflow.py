@@ -44,7 +44,10 @@ import threading
 from typing import Any
 
 from codemender.cm import Finding
-from codemender.log_format import DEFAULT_LOG_LEVEL
+from codemender.log_format import (
+    DEFAULT_LOG_LEVEL,
+    extract_error_source,
+)
 from codemender.sarif import SarifDocument, SarifError
 from codemender.vcs.git import (
     SuggestionHunk,
@@ -59,6 +62,7 @@ from launcher.base import (
     Launcher,
     LauncherConfig,
     VerifyOutcome,
+    is_clean_no_fix_receipt,
 )
 from launcher.cache import ArtifactCache
 from repohost import formatting
@@ -69,6 +73,7 @@ from repohost.export import (
     verify_cache_id,
 )
 from repohost.formatting import (
+    CANCELLED_ERROR_SUMMARY,
     CELL_FAILED,
     CELL_NO_FIX,
     CELL_PATCH,
@@ -84,7 +89,10 @@ from repohost.formatting import (
     extract_finding_index,
     format_cell_link,
     format_downgraded_patch_summary,
+    format_failure_gate_description,
     format_suggestion_summary,
+    format_summary_error,
+    format_verify_failure_reason,
     mark_summary_finding_dismissed,
     reconstruct_finding_sarif,
     same_lines_note,
@@ -586,7 +594,7 @@ class Workflow:
     self._cancelled = True
     if self._last_run_mode is not None and self._last_run_status is None:
       self._last_run_status = "CANCELLED"
-      self._last_run_error = "Run was cancelled or interrupted."
+      self._last_run_error = CANCELLED_ERROR_SUMMARY
     try:
       self.launcher.stop()
     except Exception as e:  # pylint: disable=broad-exception-caught
@@ -602,7 +610,7 @@ class Workflow:
             self.render_summary(
                 self._active_findings,
                 self._rendered_cell_statuses(),
-                error="Run was cancelled or interrupted.",
+                error=format_summary_error(cancelled=True),
             )
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
@@ -613,7 +621,7 @@ class Workflow:
         self.host.set_security_gate(
             SecurityGate(
                 state=SecurityGateState.ERROR,
-                description="CodeMender: Scan interrupted or cancelled",
+                description=format_failure_gate_description(cancelled=True),
             )
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
@@ -729,6 +737,7 @@ class Workflow:
 
     return unique_findings, fp_to_task_id, task_to_fp
 
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
   @staticmethod
   def _is_clean_no_fix(fix_outcome: FixOutcome) -> bool:
     """Returns True when a fix completed cleanly without producing a patch."""
@@ -737,7 +746,7 @@ class Workflow:
     receipt = fix_outcome.receipt
     if receipt is None:
       return False
-    if receipt.exit_code == 3:
+    if is_clean_no_fix_receipt(receipt):
       return True
     error = fix_outcome.error or ""
     if receipt.status == "SUCCESS":
@@ -1072,18 +1081,15 @@ class Workflow:
       self,
       err: str,
       *,
-      gate_description: str | None = None,
+      error_source: str | None = None,
       finding_ids: list[str] | None = None,
       findings: list[Finding] | None = None,
       set_gate: bool = True,
   ) -> WorkflowFindOutcome:
     """Publishes an ERROR security gate (when enabled) and returns ERROR."""
     if set_gate and self.config.fail_on_findings:
-      description = (
-          gate_description
-          if gate_description is not None
-          else f"CodeMender: Scan execution failed: {err}"
-      )
+      resolved_source = error_source or extract_error_source(err)
+      description = format_failure_gate_description(resolved_source)
       self.host.set_security_gate(
           SecurityGate(
               state=SecurityGateState.ERROR,
@@ -1192,12 +1198,13 @@ class Workflow:
     for fid in list(self._cell_statuses.keys()):
       if self._cell_statuses[fid] in (CELL_WORKING, "Pending"):
         self._cell_statuses[fid] = CELL_FAILED
+    source = extract_error_source(str(err))
     try:
       self.host.upsert_summary(
           self.render_summary(
               unique_findings,
               self._rendered_cell_statuses(),
-              error=f"Scan execution failed: {err}",
+              error=format_summary_error(source),
           )
       )
     except Exception as sum_err:  # pylint: disable=broad-exception-caught
@@ -1319,7 +1326,7 @@ class Workflow:
       outcome = self._run_find_impl()
     except KeyboardInterrupt:
       self._last_run_status = "CANCELLED"
-      self._last_run_error = "Run was cancelled or interrupted."
+      self._last_run_error = CANCELLED_ERROR_SUMMARY
       raise
     except BaseException as exc:
       if self._last_run_status is None:
@@ -1389,8 +1396,11 @@ class Workflow:
       return self._cancelled_find_outcome()
 
     if not find_outcome.ok:
+      receipt_err = getattr(find_outcome.receipt, "error", None)
+      source = extract_error_source(receipt_err)
       return self._fail_find(
-          f"Find process failed with receipt: {find_outcome.receipt}"
+          f"Find process failed with receipt: {find_outcome.receipt}",
+          error_source=source,
       )
 
     reported_ids = list(find_outcome.finding_ids or [])
@@ -1669,15 +1679,19 @@ class Workflow:
       *,
       reply_status: VerifyReplyStatus = VerifyReplyStatus.FAILED,
       tag_state: str | None = "failed",
-      reply_reason: str | None = None,
+      error_source: str | None = None,
       fallback_reply: str = "Verification failed.",
   ) -> WorkflowVerifyOutcome:
     """Posts a failure reply, emits dismissed=false, and returns ERROR."""
     display_fid = finding_id or "invalid"
-    if reply_status is VerifyReplyStatus.CANCELLED and reply_reason is None:
-      rendered = self.render_verify_reply(display_fid, reply_status)
+    if reply_status is VerifyReplyStatus.CANCELLED:
+      rendered = (
+          self.render_verify_reply(display_fid, reply_status)
+          or fallback_reply
+      )
     else:
-      reason_arg = err if reply_reason is None else reply_reason
+      resolved_source = error_source or extract_error_source(err)
+      reason_arg = format_verify_failure_reason(resolved_source) or None
       rendered = (
           self.render_verify_reply(display_fid, reply_status, reason_arg)
           or fallback_reply
@@ -1737,7 +1751,7 @@ class Workflow:
       )
     except KeyboardInterrupt:
       self._last_run_status = "CANCELLED"
-      self._last_run_error = "Run was cancelled or interrupted."
+      self._last_run_error = CANCELLED_ERROR_SUMMARY
       raise
     except BaseException as exc:
       if self._last_run_status is None:
@@ -1869,10 +1883,14 @@ class Workflow:
           (verify_outcome.error if verify_outcome is not None else "")
           or "Verification worker failed"
       )
+      receipt = getattr(verify_outcome, "receipt", None)
+      receipt_err = getattr(receipt, "error", None)
+      source = extract_error_source(err) or extract_error_source(receipt_err)
       return self._fail_verify(
           comment_id,
           finding_id,
           err,
+          error_source=source,
           fallback_reply="Verification worker failed.",
       )
 
@@ -1884,7 +1902,6 @@ class Workflow:
           comment_id,
           finding_id,
           f"Unexpected status: {status_str}",
-          reply_reason=f"Status: {status_str}",
           fallback_reply="Unexpected verification status.",
       )
 

@@ -27,6 +27,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from codemender import log_format
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from launcher.cloudrun import client as cloudrun_client
@@ -664,6 +667,44 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         if label != "dispatch_error":
           self.assertTrue((repo_dir / "report.md").is_file())
 
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_failed_scan_sanitizes_newlines_and_ci_commands_in_error_log(
+      self,
+  ) -> None:
+    repo_dir, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
+        self._temp_root(), "_sanitize"
+    )
+    host = _make_host(base_sha=base_sha, head_sha=head_sha)
+    launcher = _StubWorkerLauncher(
+        scan_cache,
+        dispatch_error=RuntimeError("boom\n::error::injected\n##[error]pwn"),
+    )
+    stderr_buf = io.StringIO()
+    with (
+        contextlib.redirect_stderr(stderr_buf),
+        log_format.scoped_stderr_logging("info"),
+    ):
+      exit_code = gitlab_workflow.run_find(
+          _make_config(),
+          host=host,
+          launcher=launcher,
+          workspace_dir=repo_dir,
+      )
+    self.assertEqual(exit_code, 1)
+    stderr_text = stderr_buf.getvalue()
+    error_lines = [
+        ln
+        for ln in stderr_text.splitlines()
+        if "[ERROR] repohost.gitlab.gitlab_workflow " in ln
+    ]
+    self.assertEqual(len(error_lines), 1)
+    line = error_lines[0]
+    self.assertNotIn("\n", line)
+    self.assertNotIn("::error::injected", stderr_text)
+    self.assertNotIn("##[error]", stderr_text)
+    self.assertIn(": :error: :injected", line)
+    self.assertIn("# #[error]pwn", line)
+
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_pre_dispatch_failure_exports_empty_log_bundle_tasks(self) -> None:
     repo_dir, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
@@ -1199,6 +1240,99 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
         self.assertIn(expected_hint, stderr)
         self.assertNotIn("..", stderr)
         self.assertNotIn("Traceback", stderr)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_cli_sanitizes_unexpected_and_external_errors_without_multiline_tb(
+      self,
+  ) -> None:
+    poisoned = "boom\n::error::injected\n##[error]pwn"
+
+    # 1. Unexpected exception at default INFO level: single-line error, no TB.
+    _, _, _, _, info_env = self._make_cli_fixture(CODEMENDER_LOG_LEVEL="info")
+    with mock.patch.object(
+        gitlab_workflow, "run_find", side_effect=RuntimeError(poisoned)
+    ):
+      with mock.patch.object(
+          launcher_cache,
+          "open_artifact_cache",
+          return_value=launcher_cache.LocalArtifactCache(
+              self._temp_root() / "cache_info"
+          ),
+      ):
+        exit_code, stdout, stderr = gitlab_helpers.run_cli(["find"], info_env)
+    self.assertEqual((exit_code, stdout), (1, ""))
+    error_lines = [ln for ln in stderr.splitlines() if "[ERROR]" in ln]
+    self.assertEqual(len(error_lines), 1)
+    self.assertIn("Unexpected RuntimeError in cm-gitlab:", error_lines[0])
+    self.assertIn(": :error: :injected", error_lines[0])
+    self.assertIn("# #[error]pwn", error_lines[0])
+    self.assertNotIn("::error::injected", stderr)
+    self.assertNotIn("##[error]", stderr)
+    self.assertNotIn("Traceback", stderr)
+
+    # 2. Unexpected exception at DEBUG level: single-line sanitized TB logged.
+    _, _, _, _, debug_env = self._make_cli_fixture(CODEMENDER_LOG_LEVEL="debug")
+    with mock.patch.object(
+        gitlab_workflow, "run_find", side_effect=RuntimeError(poisoned)
+    ):
+      with mock.patch.object(
+          launcher_cache,
+          "open_artifact_cache",
+          return_value=launcher_cache.LocalArtifactCache(
+              self._temp_root() / "cache_debug"
+          ),
+      ):
+        exit_code_dbg, stdout_dbg, stderr_dbg = gitlab_helpers.run_cli(
+            ["find"], debug_env
+        )
+    self.assertEqual((exit_code_dbg, stdout_dbg), (1, ""))
+    self.assertNotIn("::error::injected", stderr_dbg)
+    self.assertNotIn("##[error]", stderr_dbg)
+    tb_lines = [
+        ln
+        for ln in stderr_dbg.splitlines()
+        if "Unexpected RuntimeError in cm-gitlab traceback:" in ln
+    ]
+    self.assertEqual(len(tb_lines), 1)
+    self.assertIn("[DEBUG]", tb_lines[0])
+    self.assertIn("RuntimeError", tb_lines[0])
+    # Every emitted line is a formatted log record (no raw multi-line TB).
+    for line in stderr_dbg.splitlines():
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
+
+    # 3. Cache / Launcher / RepoHost errors neutralize newlines, ::, and ##[.
+    root, _, _, _, ext_env = self._make_cli_fixture()
+    for target, attr, exc in (
+        (
+            launcher_cache,
+            "open_artifact_cache",
+            launcher_cache.ArtifactCacheError(poisoned),
+        ),
+        (
+            workflow,
+            "create_cloudrun_launcher",
+            launcher_base.LauncherError(poisoned),
+        ),
+        (
+            gitlab_workflow,
+            "run_find",
+            models.RepoHostError(poisoned),
+        ),
+    ):
+      with self.subTest(exc=type(exc).__name__):
+        self._patch_cloudrun_sdk(
+            root,
+            on_result=lambda _t, _c: types.SimpleNamespace(succeeded_count=1),
+        )
+        with mock.patch.object(target, attr, side_effect=exc):
+          rc, out, err_out = gitlab_helpers.run_cli(["find"], ext_env)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertNotIn("::error::injected", err_out)
+        self.assertNotIn("##[error]", err_out)
+        self.assertIn(": :error: :injected", err_out)
+        self.assertIn("# #[error]pwn", err_out)
+        for line in err_out.splitlines():
+          self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
 
   def test_cli_sigterm_cancels_running_cloudrun_execution_and_exits_one(
       self,

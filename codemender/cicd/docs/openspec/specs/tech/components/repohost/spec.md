@@ -93,6 +93,10 @@ When differential scanning detects findings and remediation is enabled (`config.
 5. **Bounded Concurrency Dispatch:** For all novel actionable findings, the workflow MUST call `Launcher.fix(finding_ids=novel_ids, max_workers=config.max_parallel)` and iterate over yielded `FixOutcome` instances, isolating individual `no_fix` or task failures so sibling fixes continue without failing the scan.
 6. **Progressive Comment Updates:** As each `FixOutcome` is yielded by `Launcher.fix()`, the workflow MUST post the remediation via `RepoHost.post_suggestion()` and progressively update the sticky summary comment.
 7. **Clean Exit When Already Commented:** If all detected findings have active bot comments from prior runs, the workflow MUST exit cleanly without dispatching fix tasks to `Launcher`.
+8. **Clean `no_fix` vs. `Failed` Classification:** When a fix task produces no non-empty diff, the workflow MUST classify the finding as `❌ No fix` rather than `⚠️ Failed` only when either:
+   - the task receipt has exit code `3` with `receipt.error` unset (`None`); or
+   - **Compatibility boundary:** the task receipt has `status == "SUCCESS"` and the outcome either has no error or reports only an empty or missing patch artifact (preserving backward compatibility with legacy or custom `Launcher` implementations).
+   All other non-diff fix outcomes—including exit code `3` receipts carrying a non-empty `receipt.error`, abnormal exit codes, crashes, timeouts, and oversized-patch errors—MUST be classified as `⚠️ Failed`.
 
 #### Scenario: Deduplicating against trusted bot comments
 - **WHEN** 3 findings are detected during differential scan, but 2 have identical active bot comments from a prior run
@@ -101,6 +105,12 @@ When differential scanning detects findings and remediation is enabled (`config.
 #### Scenario: Ignoring spoofed third-party fingerprint comments
 - **WHEN** an untrusted user posts a PR comment containing a CodeMender finding fingerprint tag
 - **THEN** the workflow MUST disregard the third-party comment and dispatch the fix task for that finding.
+
+#### Scenario: Exit-3 fix receipt with error classifies as Failed
+- **GIVEN** a fix task produces no non-empty diff and returns a receipt with exit code `3`
+- **WHEN** `receipt.error` is non-empty (such as a source-prefixed failure summary)
+- **THEN** the workflow MUST mark that finding's summary cell `⚠️ Failed`
+- **AND** when `receipt.error` is `None`, the workflow MUST mark that finding's summary cell `❌ No fix`.
 
 ---
 
@@ -135,10 +145,10 @@ When `config.fail_on_findings` is enabled in commit-status gating mode, the work
 | **Clean Scan** | 0 actionable findings | `SUCCESS` | `CodeMender: No security findings detected` | `0` |
 | **Remediated Scan** | $\ge 1$ findings, all fixes posted | `FAILURE` | `CodeMender: N security finding(s) detected (remediations suggested)` | `0` (status gate) / `1` (exit gate) |
 | **Unremediated Scan**| $\ge 1$ findings, fixes disabled/failed | `FAILURE` | `CodeMender: N security finding(s) detected` | `0` (status gate) / `1` (exit gate) |
-| **Execution Error** | Scan command failed or crashed | `ERROR` | `CodeMender: Scan execution failed: <error>` | `1` (or `3`) |
+| **Execution Error** | Scan command failed or crashed | `ERROR` | Closed-map category template pointing to CI logs without raw error text (`CodeMender: Scan timed out (see CI logs)`, `CodeMender: Scan failed during analysis (see CI logs)`, `CodeMender: Scan failed during artifact transit (see CI logs)`, `CodeMender: Scan runner failed (see CI logs)`, or generic `CodeMender: Scan execution failed (see CI logs)`) | `1` (or `3`) |
 | **Interrupted / Cancel**| Cancelled by signal or timeout | `ERROR` | `CodeMender: Scan interrupted or cancelled` | `1` |
 
-`set_security_gate()` MUST NOT be called when `config.fail_on_findings` is `False` or in exit-code mode ([ADR-0004](../../../../../adr/ADR-0004.md)). Completed scans MUST publish artifacts and comments before exiting, and MUST exit `0` whenever `config.fail_on_findings` is `False`.
+Commit status descriptions for `ERROR` gates MUST use the closed-map templates in [REQ-0007](#req-0007) and MUST NOT interpolate raw exception messages, stack traces, or worker log excerpts. `set_security_gate()` MUST NOT be called when `config.fail_on_findings` is `False` or in exit-code mode ([ADR-0004](../../../../../adr/ADR-0004.md)). Completed scans MUST publish artifacts and comments before exiting, and MUST exit `0` whenever `config.fail_on_findings` is `False`.
 
 #### Scenario: Actionable findings present with suggested fixes posted
 - **GIVEN** commit-status gating is enabled with `config.fail_on_findings == True`
@@ -167,6 +177,7 @@ All review summaries, comments, and replies posted to `RepoHost` MUST adhere to 
 3. **Dynamic Code Fence Lengths:** Diffs embedded in Markdown MUST use dynamic code fence delimiters with a backtick count greater than any backtick sequence in the diff content (at least 3 backticks), truncating oversized comments on clean line boundaries closing open fences.
 4. **Length Bounds:** Finding titles MUST be truncated to 120 characters and descriptions/details bounded (e.g. 1,000–2,000 characters) before escaping and table rendering so HTML entities are never split.
 5. **HTML & Markdown Image Exfiltration Defense:** Multi-line untrusted prose (such as finding analysis details and verification dismissal reasons) rendered outside code spans MUST escape raw HTML angle brackets (`<`, `>`) and strip or neutralize all Markdown image syntax (inline `![alt](url)`, reference `![alt][id]`, shortcut `![id]`, and consecutive-`!` prefixes `!![`) in linear time so VCS image proxies cannot be triggered for 0-click data exfiltration.
+6. **Closed-Map Review-Surface Failure Templates:** Failure and cancellation messages rendered on PR/MR review surfaces—commit status (`SecurityGate`) descriptions, sticky summary error banners, and verification failure or cancellation thread replies—MUST map recognized leading error source prefixes (`cm`, `runner`, `timeout`, `transit`) and cancellations through fixed closed-map templates pointing users to CI job logs or the `cm-logs` artifact, falling back to generic templates for unrecognized or raw errors. Raw exception strings, stack traces, and `runner.log` excerpts MUST NOT be echoed on PR/MR review surfaces, while non-failure verification verdicts (`DISMISSED`, `VERIFIED`, `OPEN`) MUST continue rendering sanitized verdict reasons, `WorkflowFindOutcome.error`, `WorkflowVerifyOutcome.error`, and `cm-logs/summary.json` MUST retain the diagnostic error (subject to [REQ-0012](#req-0012) bounds in `summary.json`), and CI console logs MUST emit single-line sanitized diagnostics per [REQ-0013](#req-0013).
 
 #### Scenario: Escaping table injection characters
 - **WHEN** a SARIF finding message contains `foo | bar`, `foo \| baz`, `@admin`, and begins with `/close`
@@ -175,6 +186,11 @@ All review summaries, comments, and replies posted to `RepoHost` MUST adhere to 
 #### Scenario: Neutralizing Markdown and HTML image exfiltration payloads in finding details
 - **WHEN** a finding analysis or dismissal reason contains `![exfil](https://attacker.example/leak)`, `!![exfil]` paired with `[exfil]: https://attacker.example/leak`, or `<img src="https://attacker.example/leak">`
 - **THEN** the sanitized comment body MUST strip or neutralize the `![` image tokens and escape `<img` as `&lt;img` so no external image request is rendered.
+
+#### Scenario: Failure review surfaces render closed-map templates without echoing raw errors
+- **WHEN** a scan or verification fails with a source-tagged error (such as `timeout: ...`) or an untagged raw exception containing stack traces, `runner.log` excerpts, or Markdown/HTML payloads
+- **THEN** the commit status description, sticky summary error banner, and verification failure or cancellation reply MUST emit the matching closed-map template (or generic fallback) without echoing raw error text, stack traces, or worker logs
+- **AND** `WorkflowFindOutcome.error` or `WorkflowVerifyOutcome.error` MUST retain the diagnostic error for `cm-logs/summary.json` ([REQ-0012](#req-0012)) and sanitized CI logging ([REQ-0013](#req-0013)).
 
 ---
 
@@ -298,6 +314,9 @@ Host and worker components MUST use a shared plain-text log formatter and canoni
    - The selected level MUST apply to Layer 1 host logging and MUST propagate to Layer 2 via `RunManifest.log_level` ([ArtifactCache REQ-0006](../artifact-cache/spec.md#req-0006), [Launcher REQ-0001](../launcher/spec.md#req-0001)) without passing verbosity flags to `cm`.
 3. **Package-Scoped `DEBUG`:**
    - When `debug` is selected, `DEBUG` records from the repository's own packages MUST emit, third-party `DEBUG` records MUST be suppressed (even when a third-party logger explicitly enables `DEBUG`), and third-party `INFO` and higher records MUST still emit.
+4. **Single-Line Logged Error Sanitization:**
+   - CI log lines and GitHub Actions workflow annotations MUST neutralize untrusted payloads to a single line with newlines and ASCII control characters removed and runs of two or more colons (`::`) or two or more hashes before `[` (`##[`) neutralized, while leaving host-authored leading annotation markers (`::error::`, `::warning::`, `::notice::`) and single colons intact; explicit error summaries and workflow annotations MUST also be length-bounded.
+   - Unexpected CLI exceptions MUST be logged as a single-line sanitized `ERROR` record rather than a raw multi-line traceback; if traceback detail is logged, it MUST be emitted only as a single-line sanitized `DEBUG` record when `debug` verbosity is enabled.
 
 #### Scenario: Debug mode emits package logs with `[task_id]` and suppresses third-party `DEBUG`
 - **GIVEN** host logging is configured at level `debug` and the active task logging context is `"fix-finding-001"`
@@ -305,3 +324,8 @@ Host and worker components MUST use a shared plain-text log formatter and canoni
 - **THEN** the package record MUST be formatted in plain text with a UTC ISO-8601 `Z` timestamp, level, module-scoped logger name, `[fix-finding-001]`, and message
 - **AND** the third-party `DEBUG` record MUST be suppressed even when the third-party logger explicitly sets its own level to `DEBUG` (while third-party `INFO` and higher records still emit)
 - **AND** records emitted when no task logging context is set MUST omit the `[task_id]` token.
+
+#### Scenario: Untrusted error payloads cannot inject CI commands or raw tracebacks
+- **WHEN** a scan, verification, or CLI error message contains newlines, `::error::injected`, or `##[error]injected`
+- **THEN** emitted log lines and host annotations MUST collapse newlines to a single line and neutralize embedded `::` and `##[` sequences while keeping host-authored leading annotation markers intact
+- **AND** unexpected CLI exceptions MUST emit a single-line sanitized `ERROR` record with no raw multi-line traceback at default (`info`) verbosity (emitting a single-line sanitized traceback only at `debug`).

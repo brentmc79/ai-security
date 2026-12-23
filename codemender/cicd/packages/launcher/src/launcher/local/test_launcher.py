@@ -31,6 +31,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
+from codemender.log_format import scoped_stderr_logging
 from launcher.base import LauncherError, ParallelTask, RunResult
 from launcher.cache import (
     ArtifactNotFoundError,
@@ -1453,6 +1454,32 @@ class TestLocalDockerLauncher(unittest.TestCase):
       self.assertEqual(len(docker_calls), 3)
       for task_id in ("find", "fix-finding-001", "verify-finding-001"):
         self.assertEqual(cache.get_manifest(task_id).log_level, "debug")
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_local_docker_kill_stderr_log_neutralized_by_formatter(self):
+    launcher = LocalDockerLauncher(image="img:sha")
+    hostile_stderr = b"docker err\n::error::injected\n##[warning]bad\n"
+    buf = io.StringIO()
+    with (
+        patch(
+            "launcher.local.local_docker.subprocess.run",
+            return_value=MagicMock(returncode=1, stderr=hostile_stderr),
+        ),
+        patch.object(sys, "stderr", buf),
+        scoped_stderr_logging("warning"),
+    ):
+      launcher._kill(["cm-test-container"])
+
+    rendered = buf.getvalue()
+    self.assertNotIn("::error::", rendered)
+    self.assertNotIn("##[", rendered)
+    lines = rendered.splitlines()
+    self.assertEqual(len(lines), 1)
+    self.assertRegex(lines[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[WARNING\]")
+    self.assertIn("exited with code 1", lines[0])
+    self.assertIn(": :error: :injected", lines[0])
+    self.assertIn("# #[warning]bad", lines[0])
 
 
 class TestCloudRunLauncher(unittest.TestCase):

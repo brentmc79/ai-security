@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
@@ -28,6 +29,7 @@ import unittest
 from codemender.cm import Finding
 from codemender.sarif import SarifDocument
 from repohost.formatting import (
+    CANCELLED_ERROR_SUMMARY,
     CELL_DISMISSED,
     CELL_FAILED,
     CELL_SUGGESTED,
@@ -50,9 +52,13 @@ from repohost.formatting import (
     finding_tag,
     format_cell_link,
     format_downgraded_patch_summary,
+    format_failure_gate_description,
     format_patch_comment,
     format_suggestion_block,
     format_suggestion_summary,
+    format_summary_error,
+    format_verify_failure_reason,
+    format_verify_failure_reply,
     join_blocks,
     mark_summary_finding_dismissed,
     neutralize_code_fences,
@@ -563,14 +569,23 @@ class TestWorkflowFormatting(unittest.TestCase):
     self.assertIn(STICKY_SUMMARY_MARKER, clean_summary)
     self.assertIn("No security findings detected", clean_summary)
 
-    # Error summary
-    error_summary = default_render_summary(
-        [], error="Execution | failed\n/abort"
-    )
+    # Error summary renders supplied error text with Markdown sanitization
+    error_summary = default_render_summary([], error="Execution | failed\n/abort")
     self.assertIn("❌ **CodeMender scan failed.**", error_summary)
     self.assertIn(r"Execution \| failed &#47;abort", error_summary)
 
-    # CWE-74: Image and HTML injection in error summary
+    # Closed-map template error renders verbatim (preserving `cm-logs` span)
+    timeout_summary = default_render_summary(
+        [], error=format_summary_error("timeout")
+    )
+    self.assertIn("❌ **CodeMender scan failed.**", timeout_summary)
+    self.assertIn(
+        "Scan timed out. Check the CI job logs or `cm-logs` artifact for"
+        " details.",
+        timeout_summary,
+    )
+
+    # CWE-74: Direct-caller image/HTML payloads in error summary are sanitized
     error_img = default_render_summary(
         [],
         error=(
@@ -913,19 +928,43 @@ class TestWorkflowFormatting(unittest.TestCase):
     self.assertIn("manually", open_reply)
     self.assertIn("Insufficient build context", open_reply)
 
-    # CANCELLED and FAILED include retry guidance
+    # CANCELLED never echoes reason; FAILED renders supplied clause + log hint
     cancelled_reply = default_render_verify_reply(
         "f1", VerifyReplyStatus.CANCELLED
     )
-    self.assertIn("cancelled", cancelled_reply)
-    self.assertIn("retry", cancelled_reply)
-
-    failed_reply = default_render_verify_reply(
-        "f1", VerifyReplyStatus.FAILED, "timeout"
+    self.assertEqual(
+        cancelled_reply,
+        "⚠️ **Verification cancelled** for finding f1."
+        " You can retry verification by commenting again.",
     )
-    self.assertIn("Verification failed", failed_reply)
-    self.assertIn("timeout", failed_reply)
-    self.assertIn("retry", failed_reply)
+    cancelled_with_raw = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.CANCELLED,
+        "SIGTERM\nTraceback ![leak](https://attacker.example/x) <img src=1>",
+    )
+    self.assertEqual(cancelled_with_raw, cancelled_reply)
+
+    failed_timeout = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.FAILED,
+        format_verify_failure_reason("timeout"),
+    )
+    self.assertEqual(
+        failed_timeout,
+        "⚠️ **Verification failed** for finding f1: verification timed out."
+        " Check the CI job logs or `cm-logs` artifact for details."
+        " You can retry verification by commenting again.",
+    )
+
+    failed_generic = default_render_verify_reply(
+        "f1", VerifyReplyStatus.FAILED, None
+    )
+    self.assertEqual(
+        failed_generic,
+        "⚠️ **Verification failed** for finding f1."
+        " Check the CI job logs or `cm-logs` artifact for details."
+        " You can retry verification by commenting again.",
+    )
 
     # Unknown or legacy inverted status strings raise ValueError
     for bad_status in ("verified", "unverified", "inconclusive", "unknown"):
@@ -935,7 +974,7 @@ class TestWorkflowFormatting(unittest.TestCase):
               "f1", bad_status  # type: ignore[arg-type]
           )
 
-    # CWE-74: Image and HTML sanitization in verify reply reason
+    # CWE-74: Direct-caller image and HTML payloads in FAILED reason sanitized
     xss_reply = default_render_verify_reply(
         "f1",
         VerifyReplyStatus.FAILED,
@@ -948,7 +987,7 @@ class TestWorkflowFormatting(unittest.TestCase):
     # REQ-0007.4: Raw reason truncated before escaping so entities stay intact
     boundary_reason = "B" * (MAX_DESCRIPTION_LENGTH - 2) + "<img src=1>"
     boundary_reply = default_render_verify_reply(
-        "f1", VerifyReplyStatus.FAILED, boundary_reason
+        "f1", VerifyReplyStatus.DISMISSED, boundary_reason
     )
     self.assertIn("B" * (MAX_DESCRIPTION_LENGTH - 2) + "&lt;…", boundary_reply)
 
@@ -958,13 +997,134 @@ class TestWorkflowFormatting(unittest.TestCase):
         VerifyReplyStatus.DISMISSED,
         VerifyReplyStatus.VERIFIED,
         VerifyReplyStatus.OPEN,
-        VerifyReplyStatus.CANCELLED,
         VerifyReplyStatus.FAILED,
     ):
       with self.subTest(verify_status=verify_status):
         reply = default_render_verify_reply("f1", verify_status, long_reason)
         self.assertIn(expected_reason, reply)
         self.assertNotIn("D" * MAX_DESCRIPTION_LENGTH, reply)
+
+    cancelled_long = default_render_verify_reply(
+        "f1", VerifyReplyStatus.CANCELLED, long_reason
+    )
+    self.assertNotIn("D" * 20, cancelled_long)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_closed_map_failure_templates(self) -> None:
+    self.assertEqual(
+        CANCELLED_ERROR_SUMMARY, "Run was cancelled or interrupted."
+    )
+    self.assertEqual(
+        format_failure_gate_description(cancelled=True),
+        "CodeMender: Scan interrupted or cancelled",
+    )
+    self.assertEqual(
+        format_failure_gate_description("timeout", cancelled=True),
+        "CodeMender: Scan interrupted or cancelled",
+    )
+    self.assertEqual(
+        format_summary_error("timeout", cancelled=True),
+        CANCELLED_ERROR_SUMMARY,
+    )
+    self.assertEqual(
+        format_summary_error(cancelled=True),
+        CANCELLED_ERROR_SUMMARY,
+    )
+
+    expected_gates = {
+        "timeout": "CodeMender: Scan timed out (see CI logs)",
+        "cm": "CodeMender: Scan failed during analysis (see CI logs)",
+        "transit": "CodeMender: Scan failed during artifact transit (see CI logs)",
+        "runner": "CodeMender: Scan runner failed (see CI logs)",
+        None: "CodeMender: Scan execution failed (see CI logs)",
+    }
+    expected_summaries = {
+        "timeout": (
+            "Scan timed out. Check the CI job logs or `cm-logs` artifact for"
+            " details."
+        ),
+        "cm": (
+            "CodeMender analysis or remediation failed. Check the CI job logs"
+            " or `cm-logs` artifact for details."
+        ),
+        "transit": (
+            "Artifact transit failed. Check the CI job logs or `cm-logs`"
+            " artifact for details."
+        ),
+        "runner": (
+            "Scan runner failed. Check the CI job logs or `cm-logs` artifact"
+            " for details."
+        ),
+        None: (
+            "Scan execution failed. Check the CI job logs or `cm-logs` artifact"
+            " for details."
+        ),
+    }
+    expected_verify_clauses = {
+        "timeout": "verification timed out",
+        "cm": "CodeMender verification encountered an error",
+        "transit": "artifact transit failed",
+        "runner": "verification runner encountered an error",
+        None: "",
+    }
+
+    for source, expected_gate in expected_gates.items():
+      with self.subTest(source=source):
+        # 1. Commit status gate descriptions
+        gate = format_failure_gate_description(source)
+        self.assertEqual(gate, expected_gate)
+        self.assertEqual(format_failure_gate_description(source=source), gate)
+        self.assertLessEqual(
+            len(gate), DEFAULT_STATUS_DESCRIPTION_MAX_CHARACTERS
+        )
+        if source is not None:
+          self.assertEqual(
+              format_failure_gate_description(f"  {source.upper()}  "),
+              expected_gate,
+          )
+
+        # 2. Sticky summary errors
+        summary_err = format_summary_error(source)
+        self.assertEqual(summary_err, expected_summaries[source])
+        self.assertEqual(format_summary_error(source=source), summary_err)
+        rendered_summary = default_render_summary([], error=summary_err)
+        self.assertIn(expected_summaries[source], rendered_summary)
+
+        # 3. Verify failure clauses and replies
+        clause = format_verify_failure_reason(source)
+        self.assertEqual(clause, expected_verify_clauses[source])
+        self.assertEqual(format_verify_failure_reason(source=source), clause)
+        reply = format_verify_failure_reply("f1", source)
+        self.assertEqual(
+            default_render_verify_reply(
+                "f1", VerifyReplyStatus.FAILED, clause or None
+            ),
+            reply,
+        )
+        if clause:
+          self.assertIn(f"finding f1: {clause}.", reply)
+        else:
+          self.assertIn("finding f1. Check the CI job logs", reply)
+
+    # Unrecognized or raw strings fall back to generic closed-map templates.
+    for bad_source in (
+        "unknown",
+        "timeout: raw",
+        "Traceback (most recent call last):\n  File 'a.py'",
+        "![exfil](https://evil.example/leak) <img src=x> /approve @admin",
+        "",
+        "   ",
+        None,
+    ):
+      with self.subTest(bad_source=bad_source):
+        self.assertEqual(
+            format_failure_gate_description(bad_source), expected_gates[None]
+        )
+        self.assertEqual(
+            format_summary_error(bad_source), expected_summaries[None]
+        )
+        self.assertEqual(format_verify_failure_reason(bad_source), "")
 
 
 class TestSummaryParsingAndReconstruction(unittest.TestCase):

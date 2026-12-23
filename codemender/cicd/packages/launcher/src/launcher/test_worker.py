@@ -833,6 +833,27 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertEqual(logging.getLogger("codemender").level, logging.ERROR)
     self.assertEqual(root.handlers, handlers_before)
 
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_capture_runner_log_preserves_raw_multiline_diagnostics(self):
+    before = snapshot_log_levels()
+    self.addCleanup(restore_log_levels, before)
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    log_path = self.tmp_path / "runner_raw.log"
+    raw_payload = "line1\nstd::vector<int>\n::error::x"
+
+    with worker._capture_runner_log(log_path, "info"):
+      logging.getLogger("codemender.runner.commands.find_diff").info(
+          "%s", raw_payload
+      )
+
+    captured = log_path.read_text(encoding="utf-8")
+    lines = captured.splitlines()
+    self.assertEqual(len(lines), 3)
+    self.assertTrue(lines[0].endswith("line1"))
+    self.assertEqual(lines[1], "std::vector<int>")
+    self.assertEqual(lines[2], "::error::x")
+
 
 if __name__ == "__main__":
   unittest.main()

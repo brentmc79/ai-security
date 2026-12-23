@@ -40,6 +40,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest import mock
@@ -47,7 +48,9 @@ from unittest import mock
 from codemender.log_format import (
     CodeMenderFormatter,
     DEFAULT_LOG_LEVEL,
+    extract_error_source,
     get_task_id,
+    scoped_stderr_logging,
     task_log_context,
 )
 import launcher.base as base_module
@@ -70,10 +73,15 @@ from launcher.base import (
     _spill_runner_log,
     _synthesize_fallback_receipt,
     create_repo_archive_excluding_sensitive_files,
+    is_clean_no_fix_receipt,
 )
 from launcher.cache import (
     ArtifactCacheError,
+    ArtifactIntegrityError,
     ArtifactNotFoundError,
+    CacheConfigurationError,
+    CachePermissionError,
+    CacheTransientError,
     ExecutionReceipt,
     LocalArtifactCache,
     RunManifest,
@@ -354,7 +362,7 @@ class TestLauncherContract(unittest.TestCase):
           started_at="2026-11-01T00:00:00Z",
           completed_at="2026-11-01T00:01:00Z",
           duration_seconds=60.0,
-          error="No patch generated (exit 3 NO_FIX)",
+          error=None,
           artifacts={"log": log_key},
       )
       cache.put_receipt(task_id, no_fix_receipt)
@@ -367,6 +375,106 @@ class TestLauncherContract(unittest.TestCase):
       mock_stderr.assert_not_called()
     finally:
       temp_dir.cleanup()
+
+  def test_run_worker_fix_exit_3_with_error_spills_runner_log_untouched(self):
+    temp_dir = tempfile.TemporaryDirectory()
+    try:
+      cache = LocalArtifactCache(Path(temp_dir.name))
+      launcher = _TestLauncher(cache=cache)
+      task_id = "fix-finding-004"
+      log_key = f"tasks/{task_id}/output/runner.log"
+      cache.put_bytes(log_key, b"error: std::vector<int> failed\n")
+
+      failed_receipt = ExecutionReceipt(
+          status="FAILURE",
+          exit_code=3,
+          command="fix",
+          task_id=task_id,
+          started_at="2026-11-01T00:00:00Z",
+          completed_at="2026-11-01T00:01:00Z",
+          duration_seconds=60.0,
+          error="cm: 'cm fix' exited with code 1",
+          artifacts={"log": log_key},
+      )
+      cache.put_receipt(task_id, failed_receipt)
+      launcher.worker_exit_codes[task_id] = 3
+
+      buf = io.StringIO()
+      with mock.patch.object(sys, "stderr", buf):
+        res = launcher.run_worker(task_id)
+
+      self.assertEqual(res.exit_code, 3)
+      self.assertEqual(res.error, "cm: 'cm fix' exited with code 1")
+      # Raw tool output lines inside _spill_runner_log stay untouched (e.g. std::).
+      self.assertIn("error: std::vector<int> failed", buf.getvalue())
+    finally:
+      temp_dir.cleanup()
+
+  def test_is_clean_no_fix_receipt_predicates(self):
+    self.assertFalse(is_clean_no_fix_receipt(None))
+    self.assertFalse(is_clean_no_fix_receipt(None, task_id="fix-1"))
+    clean = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=3,
+        command="fix",
+        task_id="fix-finding-001",
+        started_at="2026-11-01T00:00:00Z",
+        completed_at="2026-11-01T00:01:00Z",
+        error=None,
+    )
+    self.assertTrue(is_clean_no_fix_receipt(clean))
+    # Fallback to task_id only when receipt lacks .command.
+    self.assertTrue(
+        is_clean_no_fix_receipt(
+            SimpleNamespace(exit_code=3, error=None),
+            task_id="fix-123",
+        )
+    )
+    self.assertFalse(
+        is_clean_no_fix_receipt(
+            SimpleNamespace(exit_code=3, error=None),
+            task_id="verify-123",
+        )
+    )
+    self.assertFalse(
+        is_clean_no_fix_receipt(
+            ExecutionReceipt(
+                status="FAILURE",
+                exit_code=3,
+                command="fix",
+                task_id="fix-finding-001",
+                started_at="2026-11-01T00:00:00Z",
+                completed_at="2026-11-01T00:01:00Z",
+                error="cm: fix failed",
+            )
+        )
+    )
+    verify_exit3 = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=3,
+        command="verify",
+        task_id="verify-finding-001",
+        started_at="2026-11-01T00:00:00Z",
+        completed_at="2026-11-01T00:01:00Z",
+        error=None,
+    )
+    self.assertFalse(is_clean_no_fix_receipt(verify_exit3))
+    # Authoritative receipt.command="verify" wins even if task_id starts with fix-.
+    self.assertFalse(
+        is_clean_no_fix_receipt(verify_exit3, task_id="fix-override")
+    )
+    self.assertFalse(
+        is_clean_no_fix_receipt(
+            ExecutionReceipt(
+                status="SUCCESS",
+                exit_code=0,
+                command="fix",
+                task_id="fix-finding-001",
+                started_at="2026-11-01T00:00:00Z",
+                completed_at="2026-11-01T00:01:00Z",
+            )
+        )
+    )
 
   def test_run_worker_reraises_not_implemented_error(self):
     class StubLauncher(Launcher):
@@ -962,11 +1070,13 @@ class TestFindOrchestration(unittest.TestCase):
       self.launcher.find(self.repo_dir, base_ref="main")
     self.assertIn("Failed to parse output SARIF", str(ctx.exception))
 
-  def test_find_worker_failure_preserves_runner_log_in_error(self):
+  def test_find_worker_failure_omits_runner_log_and_preserves_error_source(
+      self,
+  ):
     self.launcher.worker_exit_codes["find"] = EXIT_EXECUTION_FAILURE
     self.cache.put_bytes(
         "tasks/find/output/runner.log",
-        b"Scan worker crashed: syntax error in config\n",
+        b"RAW_RUNNER_LOG_SHOULD_NOT_APPEAR\nstack trace line\n",
     )
     receipt = ExecutionReceipt(
         status="FAILURE",
@@ -975,13 +1085,93 @@ class TestFindOrchestration(unittest.TestCase):
         task_id="find",
         started_at="2026-10-30T00:00:00Z",
         completed_at="2026-10-30T00:00:01Z",
+        error="cm: 'cm find --diff' failed\n::error::injected\n##[error]bad",
     )
     self.cache.put_receipt("find", receipt)
-    with self.assertRaises(LauncherError) as ctx:
+
+    with (
+        mock.patch.object(
+            self.cache,
+            "get_task_output",
+            side_effect=AssertionError("runner.log must not be read on failure"),
+        ),
+        mock.patch("sys.stderr.write"),
+        self.assertRaises(LauncherError) as ctx,
+    ):
       self.launcher.find(self.repo_dir, base_ref="main")
-    self.assertIn(
-        "Scan worker crashed: syntax error in config", str(ctx.exception)
+
+    err_msg = str(ctx.exception)
+    self.assertFalse(hasattr(ctx.exception, "error_source"))
+    self.assertEqual(extract_error_source(err_msg), "cm")
+    self.assertTrue(err_msg.startswith("cm: find-diff failed with exit code 3"))
+    self.assertIn("cm: 'cm find --diff' failed", err_msg)
+    self.assertNotIn("RAW_RUNNER_LOG_SHOULD_NOT_APPEAR", err_msg)
+    self.assertNotIn("\n", err_msg)
+    self.assertNotIn("::error::", err_msg)
+    self.assertNotIn("##[", err_msg)
+
+  def test_find_worker_failure_without_receipt_error_uses_static_fallback(self):
+    self.launcher.worker_exit_codes["find"] = EXIT_EXECUTION_FAILURE
+    self.cache.put_bytes(
+        "tasks/find/output/runner.log",
+        b"RAW_OLD_WORKER_RUNNER_LOG_CONTENT\n",
     )
+    receipt = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=EXIT_EXECUTION_FAILURE,
+        command="find-diff",
+        task_id="find",
+        started_at="2026-10-30T00:00:00Z",
+        completed_at="2026-10-30T00:00:01Z",
+        error=None,
+    )
+    self.cache.put_receipt("find", receipt)
+
+    with (
+        mock.patch.object(
+            self.cache,
+            "get_task_output",
+            side_effect=AssertionError("runner.log must not be read on failure"),
+        ),
+        mock.patch("sys.stderr.write"),
+        self.assertRaises(LauncherError) as ctx,
+    ):
+      self.launcher.find(self.repo_dir, base_ref="main")
+
+    err_msg = str(ctx.exception)
+    self.assertFalse(hasattr(ctx.exception, "error_source"))
+    self.assertIsNone(extract_error_source(err_msg))
+    self.assertIn(
+        "no error details recorded in receipt; check CI logs or cm-logs/",
+        err_msg,
+    )
+    self.assertNotIn("RAW_OLD_WORKER_RUNNER_LOG_CONTENT", err_msg)
+
+  def test_find_worker_failure_preserves_full_bounded_receipt_error(self):
+    self.launcher.worker_exit_codes["find"] = EXIT_EXECUTION_FAILURE
+    bounded_error = "cm: " + ("x" * 486) + "ROOT_CAUSE"
+    self.assertEqual(len(bounded_error), 500)
+    receipt = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=EXIT_EXECUTION_FAILURE,
+        command="find-diff",
+        task_id="find",
+        started_at="2026-10-30T00:00:00Z",
+        completed_at="2026-10-30T00:01:00Z",
+        error=bounded_error,
+    )
+    self.cache.put_receipt("find", receipt)
+
+    with (
+        mock.patch("sys.stderr.write"),
+        self.assertRaises(LauncherError) as ctx,
+    ):
+      self.launcher.find(self.repo_dir, base_ref="main")
+
+    err_msg = str(ctx.exception)
+    self.assertEqual(extract_error_source(err_msg), "cm")
+    self.assertIn("ROOT_CAUSE", err_msg)
+    self.assertTrue(err_msg.endswith("ROOT_CAUSE"))
 
   def test_find_propagates_storage_cache_errors(self):
     receipt = ExecutionReceipt(
@@ -2145,23 +2335,59 @@ class TestBug08RobustnessAndInputSanitization(unittest.TestCase):
     r2 = ParallelResult(key="k2", error=None)
     self.assertEqual(r2.error, "")
 
+    # Fail closed when receipt is None on exit_code=3 (preserve explicit/source error).
     r3 = ParallelResult(
-        key="k3", exit_code=3, error="Should be cleared on code 3"
+        key="k3", exit_code=3, error="timeout: worker timed out"
     )
-    self.assertEqual(r3.error, "")
+    self.assertEqual(r3.error, "timeout: worker timed out")
 
-    rec = ExecutionReceipt(
+    # Clean fix exit_code=3 receipt (error=None) clears error to "".
+    clean_rec = ExecutionReceipt(
         status="FAILURE",
         exit_code=3,
         command="fix",
         task_id="fix-1",
         started_at="2026-11-01T00:00:00Z",
         completed_at="2026-11-01T00:01:00Z",
-        error="No patch generated (exit 3 NO_FIX)",
+        error=None,
     )
-    r4 = ParallelResult(key="k4", receipt=rec, error="err")
+    r4 = ParallelResult(key="k4", receipt=clean_rec, error="err")
     self.assertEqual(r4.exit_code, 3)
     self.assertEqual(r4.error, "")
+
+    # Non-clean exit_code=3 receipt with non-empty receipt.error preserves error.
+    failed_rec = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=3,
+        command="fix",
+        task_id="fix-2",
+        started_at="2026-11-01T00:00:00Z",
+        completed_at="2026-11-01T00:01:00Z",
+        error="cm: 'cm fix' exited with code 1",
+    )
+    r5 = ParallelResult(
+        key="k5", receipt=failed_rec, error="cm: 'cm fix' exited with code 1"
+    )
+    self.assertEqual(r5.exit_code, 3)
+    self.assertEqual(r5.error, "cm: 'cm fix' exited with code 1")
+
+    # Non-fix exit_code=3 receipt (e.g., verify) with error=None preserves error.
+    verify_exit3_rec = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=3,
+        command="verify",
+        task_id="verify-x",
+        started_at="2026-11-01T00:00:00Z",
+        completed_at="2026-11-01T00:01:00Z",
+        error=None,
+    )
+    r6 = ParallelResult(
+        task_id="verify-x",
+        receipt=verify_exit3_rec,
+        error="boom",
+    )
+    self.assertEqual(r6.exit_code, 3)
+    self.assertEqual(r6.error, "boom")
 
 
 # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0001
@@ -2479,6 +2705,362 @@ class TestLauncherLoggingAndSpill(unittest.TestCase):
       _spill_runner_log(cache, "err-task")
     self.assertEqual(buf.getvalue(), "")
     self.assertTrue(any("err-task" in msg for msg in logs.output))
+
+
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+class TestLauncherErrorClassificationAndSanitization(unittest.TestCase):
+  """Tests for source-tagged fallback receipts, exit-3 propagation, and log sanitization."""
+
+  def setUp(self):
+    self.temp_dir = tempfile.TemporaryDirectory()
+    self.cache = LocalArtifactCache(Path(self.temp_dir.name) / "cache")
+
+  def tearDown(self):
+    self.temp_dir.cleanup()
+
+  def test_synthesize_fallback_receipt_source_prefix_guarantees(self):
+    timeout_r = _synthesize_fallback_receipt(
+        task_id="find",
+        exit_code=124,
+        error_message="timed out after 60s\nline2",
+        timestamp_start="2026-11-01T00:00:00Z",
+    )
+    self.assertTrue((timeout_r.error or "").startswith("timeout: "))
+    self.assertNotIn("\n", timeout_r.error or "")
+
+    runner_r = _synthesize_fallback_receipt(
+        task_id="fix-finding-001",
+        exit_code=137,
+        error_message="OOM killed\nmore info",
+        timestamp_start="2026-11-01T00:00:00Z",
+    )
+    self.assertTrue((runner_r.error or "").startswith("runner: "))
+    self.assertNotIn("\n", runner_r.error or "")
+
+    transit_r = _synthesize_fallback_receipt(
+        task_id="fix-finding-001",
+        exit_code=3,
+        error_message="transit: GCS 503\ndetail",
+        timestamp_start="2026-11-01T00:00:00Z",
+    )
+    self.assertTrue((transit_r.error or "").startswith("transit: "))
+    self.assertFalse((transit_r.error or "").startswith("transit: transit:"))
+    self.assertNotIn("\n", transit_r.error or "")
+
+  def test_run_worker_fallback_receipt_tags_timeout_transit_and_runner(self):
+    # 1. Dispatch TimeoutError -> timeout:
+    class _TimeoutDispatchLauncher(_TestLauncher):
+
+      def _dispatch_worker(self, task_id, timeout_seconds=None):
+        del task_id, timeout_seconds
+        raise TimeoutError("deadline exceeded")
+
+    res_timeout = _TimeoutDispatchLauncher(cache=self.cache).run_worker(
+        "fix-timeout-exc"
+    )
+    self.assertEqual(res_timeout.exit_code, 124)
+    self.assertTrue((res_timeout.error or "").startswith("timeout: "))
+
+    # 2. Exit 124 without receipt -> timeout:
+    launcher = _TestLauncher(cache=self.cache)
+    launcher.worker_exit_codes["fix-124"] = 124
+    res_124 = launcher.run_worker("fix-124")
+    self.assertEqual(res_124.exit_code, 124)
+    self.assertTrue((res_124.error or "").startswith("timeout: "))
+
+    # 3. Dispatch ArtifactCacheError -> transit:
+    class _TransitDispatchLauncher(_TestLauncher):
+
+      def _dispatch_worker(self, task_id, timeout_seconds=None):
+        del task_id, timeout_seconds
+        raise CacheTransientError("GCS unreachable")
+
+    res_dispatch_transit = _TransitDispatchLauncher(
+        cache=self.cache
+    ).run_worker("fix-dispatch-transit")
+    self.assertEqual(res_dispatch_transit.exit_code, 1)
+    self.assertTrue((res_dispatch_transit.error or "").startswith("transit: "))
+
+    # 4. Dispatch generic exception -> runner:
+    class _RunnerDispatchLauncher(_TestLauncher):
+
+      def _dispatch_worker(self, task_id, timeout_seconds=None):
+        del task_id, timeout_seconds
+        raise RuntimeError("docker daemon crashed")
+
+    res_dispatch_runner = _RunnerDispatchLauncher(cache=self.cache).run_worker(
+        "fix-dispatch-runner"
+    )
+    self.assertEqual(res_dispatch_runner.exit_code, 1)
+    self.assertTrue((res_dispatch_runner.error or "").startswith("runner: "))
+
+    # 5. Non-ArtifactNotFoundError ArtifactCacheError on get_receipt -> transit:
+    for exc_cls in (
+        CacheTransientError,
+        CachePermissionError,
+        CacheConfigurationError,
+        ArtifactIntegrityError,
+    ):
+      task_id = f"fix-read-{exc_cls.__name__}"
+      with self.subTest(exc_cls=exc_cls.__name__):
+        launcher.worker_exit_codes[task_id] = EXIT_EXECUTION_FAILURE
+        with (
+            mock.patch.object(
+                self.cache,
+                "get_receipt",
+                side_effect=exc_cls("storage read failed"),
+            ),
+            mock.patch.object(
+                self.cache,
+                "exists",
+                side_effect=CacheTransientError("probe failed"),
+            ),
+            mock.patch.object(
+                self.cache,
+                "put_receipt",
+                side_effect=CacheTransientError("writeback failed"),
+            ),
+        ):
+          res_read = launcher.run_worker(task_id)
+        self.assertEqual(res_read.status, "FAILURE")
+        self.assertEqual(res_read.exit_code, EXIT_EXECUTION_FAILURE)
+        self.assertTrue((res_read.error or "").startswith("transit: "))
+        self.assertIn("exit 3", res_read.error or "")
+        self.assertIn("storage read failed", res_read.error or "")
+
+    # 6. ArtifactNotFoundError and ValidationError on get_receipt -> runner:
+    for exc_obj in (
+        ArtifactNotFoundError("missing receipt"),
+        ValidationError("bad schema"),
+    ):
+      task_id = f"fix-missing-{type(exc_obj).__name__}"
+      with self.subTest(exc=type(exc_obj).__name__):
+        launcher.worker_exit_codes[task_id] = 137
+        with mock.patch.object(self.cache, "get_receipt", side_effect=exc_obj):
+          res_missing = launcher.run_worker(task_id)
+        self.assertEqual(res_missing.exit_code, 137)
+        self.assertTrue((res_missing.error or "").startswith("runner: "))
+
+  def test_run_parallel_and_fix_propagate_receipt_error_on_exit_3_failure(self):
+    launcher = _TestLauncher(cache=self.cache)
+    self.cache.put_scan_meta(
+        ScanMetadata(
+            base_ref="main",
+            head_sha="a" * 40,
+            finding_ids=("finding-001", "finding-002"),
+        )
+    )
+
+    # finding-001: classified cm: failure on exit 3
+    self.cache.put_receipt(
+        "fix-finding-001",
+        ExecutionReceipt(
+            status="FAILURE",
+            exit_code=3,
+            command="fix",
+            task_id="fix-finding-001",
+            started_at="2026-11-01T00:00:00Z",
+            completed_at="2026-11-01T00:01:00Z",
+            error="cm: 'cm fix' exited with code 1",
+        ),
+    )
+    launcher.worker_exit_codes["fix-finding-001"] = 3
+
+    # finding-002: clean no-fix on exit 3 (error=None)
+    self.cache.put_receipt(
+        "fix-finding-002",
+        ExecutionReceipt(
+            status="FAILURE",
+            exit_code=3,
+            command="fix",
+            task_id="fix-finding-002",
+            started_at="2026-11-01T00:00:00Z",
+            completed_at="2026-11-01T00:01:00Z",
+            error=None,
+        ),
+    )
+    launcher.worker_exit_codes["fix-finding-002"] = 3
+
+    # Verify run_parallel directly.
+    tasks = [
+        ParallelTask(
+            key="finding-001",
+            task_id="fix-finding-001",
+            manifest=RunManifest(
+                command="fix",
+                task_id="fix-finding-001",
+                finding_key="findings/finding-001.sarif",
+            ),
+        ),
+        ParallelTask(
+            key="finding-002",
+            task_id="fix-finding-002",
+            manifest=RunManifest(
+                command="fix",
+                task_id="fix-finding-002",
+                finding_key="findings/finding-002.sarif",
+            ),
+        ),
+    ]
+    parallel_by_key = {
+        r.key: r for r in launcher.run_parallel(tasks, max_workers=2)
+    }
+    self.assertEqual(
+        parallel_by_key["finding-001"].error, "cm: 'cm fix' exited with code 1"
+    )
+    self.assertEqual(parallel_by_key["finding-002"].error, "")
+
+    # Verify fix() generator propagates the classified exit-3 error.
+    outcomes_by_id = {
+        o.finding_id: o
+        for o in launcher.fix(finding_ids=["finding-001", "finding-002"])
+    }
+    self.assertEqual(
+        outcomes_by_id["finding-001"].error, "cm: 'cm fix' exited with code 1"
+    )
+    self.assertFalse(outcomes_by_id["finding-001"].ok)
+    self.assertEqual(outcomes_by_id["finding-002"].error, "")
+    self.assertFalse(outcomes_by_id["finding-002"].ok)
+
+  def test_dispatch_worker_exception_logs_single_line_neutralized_info_and_debug(
+      self,
+  ):
+    class _ExplodingLauncher(_TestLauncher):
+
+      def _dispatch_worker(self, task_id, timeout_seconds=None):
+        del task_id, timeout_seconds
+        raise RuntimeError("x\n::error::y\n##[error]z")
+
+    launcher = _ExplodingLauncher(cache=self.cache)
+
+    # At INFO: single-line neutralized error, no raw ::error:: / ##[, no traceback.
+    buf_info = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", buf_info),
+        scoped_stderr_logging("info"),
+    ):
+      res_info = launcher.run_worker("fix-boom-info")
+
+    info_out = buf_info.getvalue()
+    self.assertTrue((res_info.error or "").startswith("runner: "))
+    self.assertNotIn("\n", res_info.error or "")
+    self.assertNotIn("::error::", info_out)
+    self.assertNotIn("##[", info_out)
+    self.assertNotIn("Traceback (most recent call last):", info_out)
+    error_lines = [
+        line for line in info_out.splitlines() if "[ERROR]" in line
+    ]
+    self.assertEqual(len(error_lines), 1)
+    self.assertIn("RuntimeError", error_lines[0])
+    self.assertIn("x : :error: :y # #[error]z", error_lines[0])
+
+    # At DEBUG: sanitized single-line traceback emitted, still zero raw tokens/multiline.
+    buf_debug = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", buf_debug),
+        scoped_stderr_logging("debug"),
+    ):
+      launcher.run_worker("fix-boom-debug")
+
+    debug_out = buf_debug.getvalue()
+    self.assertNotIn("::error::", debug_out)
+    self.assertNotIn("##[", debug_out)
+    debug_lines = debug_out.splitlines()
+    self.assertTrue(debug_lines)
+    for line in debug_lines:
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
+    self.assertTrue(
+        any(
+            "[DEBUG]" in line and "traceback" in line.lower()
+            for line in debug_lines
+        )
+    )
+
+  def test_run_parallel_exception_logs_single_line_neutralized_and_tags_runner(
+      self,
+  ):
+    launcher = _TestLauncher()
+
+    def _exploding_isolated(task, *args, **kwargs):
+      del task, args, kwargs
+      raise ValueError("x\n::error::y\n##[error]z")
+
+    launcher.run_isolated = _exploding_isolated  # type: ignore[assignment]
+    tasks = [ParallelTask(key="task-boom", command="fix")]
+
+    # At INFO
+    buf_info = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", buf_info),
+        scoped_stderr_logging("info"),
+    ):
+      results_info = list(launcher.run_parallel(tasks, max_workers=1))
+
+    self.assertEqual(len(results_info), 1)
+    self.assertTrue(results_info[0].error.startswith("runner: "))
+    self.assertIn("Unexpected ValueError:", results_info[0].error)
+    self.assertNotIn("\n", results_info[0].error)
+
+    info_out = buf_info.getvalue()
+    self.assertNotIn("::error::", info_out)
+    self.assertNotIn("##[", info_out)
+    self.assertNotIn("Traceback (most recent call last):", info_out)
+    info_lines = info_out.splitlines()
+    self.assertEqual(len(info_lines), 1)
+    self.assertIn("Unexpected ValueError", info_lines[0])
+    self.assertIn("x : :error: :y # #[error]z", info_lines[0])
+
+    # At DEBUG
+    buf_debug = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", buf_debug),
+        scoped_stderr_logging("debug"),
+    ):
+      list(launcher.run_parallel(tasks, max_workers=1))
+
+    debug_out = buf_debug.getvalue()
+    self.assertNotIn("::error::", debug_out)
+    self.assertNotIn("##[", debug_out)
+    debug_lines = debug_out.splitlines()
+    self.assertEqual(len(debug_lines), 2)
+    for line in debug_lines:
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
+    self.assertIn("[DEBUG]", debug_lines[1])
+    self.assertIn("Traceback", debug_lines[1])
+
+  def test_run_worker_warning_logs_are_sanitized(self):
+    class _TimeoutHostileLauncher(_TestLauncher):
+
+      def _dispatch_worker(self, task_id, timeout_seconds=None):
+        del task_id, timeout_seconds
+        raise TimeoutError("slow\n::error::inject\n##[warning]bad")
+
+    launcher = _TimeoutHostileLauncher(cache=self.cache)
+    buf = io.StringIO()
+    with (
+        mock.patch.object(
+            self.cache,
+            "get_receipt",
+            side_effect=CacheTransientError("read\n::error::r\n##[error]r"),
+        ),
+        mock.patch.object(
+            self.cache,
+            "put_receipt",
+            side_effect=CacheTransientError("write\n::error::w\n##[error]w"),
+        ),
+        mock.patch.object(sys, "stderr", buf),
+        scoped_stderr_logging("warning"),
+    ):
+      res = launcher.run_worker("fix-warn-sanitize")
+
+    self.assertTrue((res.error or "").startswith("timeout: "))
+    out = buf.getvalue()
+    self.assertNotIn("::error::", out)
+    self.assertNotIn("##[", out)
+    for line in out.splitlines():
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
 
 
 if __name__ == "__main__":

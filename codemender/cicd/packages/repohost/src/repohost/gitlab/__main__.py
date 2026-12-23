@@ -244,10 +244,11 @@ def main(
       # `argparse` raises SystemExit(0) on `--help` and non-zero on bad flags.
       return 0 if exc.code == 0 else 1
     except runner.GitLabConfigError as exc:
-      logger.error("cm-gitlab configuration error: %s", exc)
+      for item in exc.errors or (str(exc),):
+        logger.error("cm-gitlab configuration error: %s", item)
       return 1
     except launcher_cache.ArtifactCacheError as exc:
-      error_message = str(exc).rstrip(".")
+      error_message = str(exc).strip().rstrip(".")
       logger.error(
           "cm-gitlab transit cache error: %s. Check"
           " CODEMENDER_GCS_TRANSIT_BUCKET, GCP_PROJECT_ID, and"
@@ -256,7 +257,7 @@ def main(
       )
       return 1
     except launcher_base.LauncherError as exc:
-      error_message = str(exc).rstrip(".")
+      error_message = str(exc).strip().rstrip(".")
       logger.error(
           "cm-gitlab launcher error: %s. Check CODEMENDER_CLOUD_RUN_JOB_NAME,"
           " CODEMENDER_GCP_REGION, and GCP_SERVICE_ACCOUNT permissions.",
@@ -269,8 +270,13 @@ def main(
     except KeyboardInterrupt:
       logger.error("cm-gitlab was cancelled by signal.")
       return 1
-    except Exception:  # pylint: disable=broad-exception-caught
-      logger.exception("Unexpected error in cm-gitlab.")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      log_format.log_sanitized_exception(
+          logger,
+          f"Unexpected {type(exc).__name__} in cm-gitlab",
+          exc,
+          max_traceback_length=2000,
+      )
       return 1
 
 
