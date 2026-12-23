@@ -153,6 +153,42 @@ from `cm`'s SARIF.
   time. A caller that wants retries can rerun the command, and CI systems
   already have retry settings.
 
+### Decision 6: Structured Dispatch Classification (`DispatchResult` & `dispatch_with_result()`)
+
+**Implements:** [REQ-0004](spec.md#req-0004), [REQ-0005](spec.md#req-0005), [REQ-0007](spec.md#req-0007)
+
+- **Choice:** Introduce a frozen `DispatchResult(exit_code: int, error: str | None = None)`
+  dataclass in `codemender.runner` (re-exported alongside
+  `dispatch_with_result()` in `codemender.runner.__main__` and lazily in
+  `codemender.runner`), `run_with_result()` on the repository command handlers
+  (`init`, `find_diff`, `fix`, `verify`), and thread-safe `*_with_error()`
+  methods plus `classify_cm_result()` on `codemender.cm`. Existing `dispatch()`
+  and `run()` entrypoints delegate to `dispatch_with_result().exit_code` and
+  `run_with_result().exit_code`.
+- **Classification boundary:**
+  - Every non-`None` `DispatchResult.error` is strictly runner-authored,
+    single-line, and formatted via `codemender.log_format.format_source_error`
+    with source `cm`, `runner`, or `timeout` (never embedding raw `cm` `stdout`
+    or `stderr`, which stay in `stderr` / `runner.log`).
+  - `fix.run_with_result()` returns `DispatchResult(exit_codes.FAILED, None)`
+    **only** when `cm fix` exited `0` and `get_finding_with_error()` returned a
+    `Finding` with `not finding.is_fixed` (genuine clean `no_fix`).
+  - Contradictory `cm` marked `FIXED` with an empty working-tree diff returns
+    `DispatchResult(exit_codes.FAILED, "cm: ...")`.
+- **Alternatives Considered:**
+  - *Add a new numeric CLI exit code for clean `no_fix`:* breaks the published
+    3-code CLI contract (`0`/`2`/`3` in [ADR-0002](../../../../../adr/ADR-0002.md))
+    and existing callers that branch on exit code `3`.
+  - *Store the last error on `CmAdapter` instance state:* breaks thread safety
+    if an adapter is shared across calls and risks stale errors leaking between
+    invocations.
+- **Rationale:** Returning `(value, error)` tuples from `CmAdapter` and
+  `DispatchResult` from `dispatch_with_result()` keeps `cm-runner`'s CLI exit
+  codes and `stdout` purity unchanged while giving `cm-worker` an exact,
+  thread-safe, wire-schema-free signal to distinguish clean `no_fix` from
+  failures (and leaves `DispatchResult` cleanly extensible for future
+  structured error codes).
+
 ## Architecture
 
 ### Execution Flow
@@ -178,26 +214,28 @@ flowchart TD
 (minus .cm_project, .exploit; non-empty)"]
     out["Write --out/NAME.diff (if --out)"]
     emit["Write diff to stdout"]
-    exit0["Exit 0"]
-    exit2["Exit 2 (zero stdout)"]
-    exit3["Exit 3 (zero stdout)"]
+    exit0["Exit 0 (error=None)"]
+    exit2["Exit 2 (zero stdout, runner:)"]
+    exit3nofix["Exit 3 clean no_fix (zero stdout, error=None)"]
+    exit3err["Exit 3 failure (zero stdout, cm:/timeout:/runner:)"]
 
     validate -->|"bad flag"| exit2
     validate --> parse
     parse -->|"not SARIF / not 1 result"| exit2
     parse --> git
-    git -->|"not a repo / uncommitted work"| exit3
+    git -->|"not a repo / uncommitted work"| exit3err
     git --> before --> import --> after
-    import -->|"import failed"| exit3
-    after -->|"no single new ID"| exit3
+    import -->|"import failed / timeout"| exit3err
+    after -->|"no single new ID / timeout"| exit3err
     after --> fix
-    fix -->|"error or timeout"| exit3
+    fix -->|"cm error or timeout"| exit3err
     fix --> status
-    status -->|"not FIXED"| exit3
+    status -->|"cm report error / missing ID"| exit3err
+    status -->|"status != FIXED"| exit3nofix
     status --> diff
-    diff -->|"empty or git error"| exit3
+    diff -->|"empty diff (cm:) or git error (runner:)"| exit3err
     diff --> out
-    out -->|"write error"| exit3
+    out -->|"write error (runner:)"| exit3err
     out --> emit --> exit0
 ```
 
@@ -205,9 +243,10 @@ flowchart TD
 
 | Module | Responsibility | Boundary Constraints |
 | :--- | :--- | :--- |
-| `packages/codemender/src/codemender/runner/__main__.py` | Registers `fix` (`--finding`, `--repo`, `--out`), builds `FixConfig`, calls `fix.run(cfg, adapter, emitter)`. | Already redirects stray `stdout` writes to `stderr` while a command runs. |
-| `packages/codemender/src/codemender/runner/commands/fix.py` | `FixConfig`, `validate()`, the steps above as one private function each, writing the diff. | Does not import `subprocess`, `repohost`, or environment-scrubbing helpers. `cm` only through `CmAdapter` (`env=None`). |
-| `packages/codemender/src/codemender/cm.py` | `Finding` dataclass and `CmAdapter` methods (`import_finding()`, `get_finding()`, `list_findings()` over `cm report --format json` executed with `cwd=repo`). | Shared with `cm-runner verify`, running `report`/`report import` in `--repo` so `cm` `0.23.0+` project-config overlays never read an unrelated working directory. |
+| `packages/codemender/src/codemender/runner/__init__.py` | Defines frozen `DispatchResult(exit_code, error=None)` and lazily re-exports `dispatch()` / `dispatch_with_result()`. | Standard library only; avoids eager `__main__` import so `python -m codemender.runner` emits no `RuntimeWarning`. |
+| `packages/codemender/src/codemender/runner/__main__.py` | Registers `fix` (`--finding`, `--repo`, `--out`), builds `FixConfig`, exposes `dispatch_with_result()` (propagating auto-init failures with their source tag) and `dispatch()` delegating to `.exit_code`. | Already redirects stray `stdout` writes to `stderr` while a command runs. |
+| `packages/codemender/src/codemender/runner/commands/fix.py` | `FixConfig`, `validate()`, `run_with_result()` returning `DispatchResult` (with `run()` delegating to `.exit_code`), the steps above, clean `no_fix` vs. classified `cm:`/`timeout:`/`runner:` failure handling, writing the diff. | Does not import `subprocess`, `repohost`, or environment-scrubbing helpers. `cm` only through `CmAdapter` (`env=None`). Never embeds raw `cm` `stdout`/`stderr` in `DispatchResult.error`. |
+| `packages/codemender/src/codemender/cm.py` | `CmResult` (with `timed_out`), `classify_cm_result()`, `Finding`, and thread-safe `CmAdapter` methods (`list_findings_with_error()`, `import_finding_with_error()`, `get_finding_with_error()`, plus backward-compatible wrappers) executed with `cwd=repo`. | Shared with `cm-runner verify`, running `report`/`report import` in `--repo` so `cm` `0.23.0+` project-config overlays never read an unrelated working directory. |
 | `packages/codemender/src/codemender/vcs/git.py` | `is_git_repository` (shared with [Find-Diff](../find-diff/spec.md)), `list_uncommitted_paths()` (with exclusions), and `diff_working_tree()` (returns the patch as bytes). | Git subprocesses stay here, run directly with `subprocess` (closed `stdin`, separate `stdout`/`stderr`). Diagnostics go to `stderr`. |
 
 ## Risks / Trade-offs

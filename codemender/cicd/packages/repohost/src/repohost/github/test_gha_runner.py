@@ -2111,6 +2111,7 @@ class TestM3OnDemandVerify(unittest.TestCase):
   def test_run_verify_cold_local_cache_stages_bundle_for_real_worker(self):
     """Real Worker run_task succeeds on cold LocalArtifactCache via #189."""
     from codemender.cm import CmAdapter  # pylint: disable=import-outside-toplevel
+    from codemender.runner import DispatchResult  # pylint: disable=import-outside-toplevel
     from codemender.runner.commands import init as init_cmd  # pylint: disable=import-outside-toplevel
     from codemender.runner.commands import verify as verify_cmd  # pylint: disable=import-outside-toplevel
     from launcher.worker import Worker  # pylint: disable=import-outside-toplevel
@@ -2153,7 +2154,7 @@ class TestM3OnDemandVerify(unittest.TestCase):
       (cfg.out / cfg.sarif_file_name).write_text(
           json.dumps(verified), encoding="utf-8"
       )
-      return 0
+      return DispatchResult(0)
 
     event = self._write_event()
     parent = Comment(
@@ -2171,8 +2172,8 @@ class TestM3OnDemandVerify(unittest.TestCase):
     )
     out_dir = os.path.join(self._temp_dir, "cold_out")
     with (
-        patch.object(init_cmd, "run", return_value=0),
-        patch.object(verify_cmd, "run", side_effect=_fake_verify),
+        patch.object(init_cmd, "run_with_result", return_value=DispatchResult(0)),
+        patch.object(verify_cmd, "run_with_result", side_effect=_fake_verify),
     ):
       rc = gha_runner.main(
           self._env(

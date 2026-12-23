@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import logging
 from pathlib import Path
@@ -36,7 +37,10 @@ from codemender.log_format import PACKAGE_LOGGERS
 from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import restore_log_levels
 from codemender.log_format import snapshot_log_levels
+from codemender.runner import DispatchResult
 from codemender.runner import __main__ as cli_main
+from codemender.runner import dispatch
+from codemender.runner import dispatch_with_result
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
@@ -46,7 +50,7 @@ from codemender.runner.events import EventEmitter
 
 
 class TestDispatch(unittest.TestCase):
-  """Unit tests for `codemender.runner.__main__.dispatch`."""
+  """Unit tests for `codemender.runner.__main__.dispatch` and `dispatch_with_result`."""
 
   def setUp(self) -> None:
     super().setUp()
@@ -55,10 +59,21 @@ class TestDispatch(unittest.TestCase):
     self.out_dir = Path("/tmp/fake-out")
     self.finding_path = Path("/tmp/finding-001.sarif")
 
+  def test_reexports_and_frozen_dispatch_result(self) -> None:
+    self.assertIs(cli_main.DispatchResult, DispatchResult)
+    self.assertIs(cli_main.dispatch_with_result, dispatch_with_result)
+    self.assertIs(cli_main.dispatch, dispatch)
+
+    res = DispatchResult(exit_codes.OK)
+    self.assertEqual(res.exit_code, exit_codes.OK)
+    self.assertIsNone(res.error)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      res.exit_code = exit_codes.FAILED  # type: ignore[misc]
+
   def test_init_skips_auto_init_and_forwards_emitter(self) -> None:
     emitter = EventEmitter(stream=io.StringIO())
     with mock.patch.object(
-        init, "run", return_value=exit_codes.OK
+        init, "run_with_result", return_value=DispatchResult(exit_codes.OK)
     ) as mock_init:
       self.assertEqual(
           cli_main.dispatch(
@@ -74,9 +89,13 @@ class TestDispatch(unittest.TestCase):
 
   def test_find_diff_runs_auto_init_and_defaults_diff_workers(self) -> None:
     with (
-        mock.patch.object(init, "run", return_value=exit_codes.OK) as mock_init,
         mock.patch.object(
-            find_diff, "run", return_value=exit_codes.OK
+            init, "run_with_result", return_value=DispatchResult(exit_codes.OK)
+        ) as mock_init,
+        mock.patch.object(
+            find_diff,
+            "run_with_result",
+            return_value=DispatchResult(exit_codes.OK),
         ) as mock_find_diff,
     ):
       rc = cli_main.dispatch(
@@ -99,10 +118,16 @@ class TestDispatch(unittest.TestCase):
 
   def test_fix_and_verify_respect_auto_init_flag(self) -> None:
     with (
-        mock.patch.object(init, "run", return_value=exit_codes.OK) as mock_init,
-        mock.patch.object(fix, "run", return_value=exit_codes.OK) as mock_fix,
         mock.patch.object(
-            verify, "run", return_value=exit_codes.OK
+            init, "run_with_result", return_value=DispatchResult(exit_codes.OK)
+        ) as mock_init,
+        mock.patch.object(
+            fix, "run_with_result", return_value=DispatchResult(exit_codes.OK)
+        ) as mock_fix,
+        mock.patch.object(
+            verify,
+            "run_with_result",
+            return_value=DispatchResult(exit_codes.OK),
         ) as mock_verify,
     ):
       rc_no_init = cli_main.dispatch(
@@ -131,25 +156,88 @@ class TestDispatch(unittest.TestCase):
   def test_auto_init_failure_and_unknown_command_skip_command_execution(
       self,
   ) -> None:
-    with (
-        mock.patch.object(
-            init, "run", return_value=exit_codes.FAILED
-        ) as mock_init,
-        mock.patch.object(
-            find_diff, "run", return_value=exit_codes.OK
-        ) as mock_find_diff,
+    for init_err in (
+        "timeout: 'cm init' timed out",
+        "cm: 'cm init --verify' reported 1 failed check(s)",
+        "runner: failed to write ~/.codemender/config.yaml",
     ):
-      rc = cli_main.dispatch("find-diff", self.adapter, repo=self.repo_dir)
-      self.assertEqual(rc, exit_codes.FAILED)
-      mock_init.assert_called_once()
-      mock_find_diff.assert_not_called()
+      with self.subTest(init_error=init_err):
+        expected = DispatchResult(exit_codes.FAILED, init_err)
+        with (
+            mock.patch.object(
+                init, "run_with_result", return_value=expected
+            ) as mock_init,
+            mock.patch.object(
+                find_diff,
+                "run_with_result",
+                return_value=DispatchResult(exit_codes.OK),
+            ) as mock_find_diff,
+        ):
+          res = cli_main.dispatch_with_result(
+              "find-diff", self.adapter, repo=self.repo_dir
+          )
+          self.assertEqual(res, expected)
+          self.assertEqual(
+              cli_main.dispatch("find-diff", self.adapter, repo=self.repo_dir),
+              exit_codes.FAILED,
+          )
+          self.assertEqual(mock_init.call_count, 2)
+          mock_find_diff.assert_not_called()
 
-      mock_init.reset_mock()
+    with mock.patch.object(
+        init, "run_with_result", return_value=DispatchResult(exit_codes.OK)
+    ) as mock_init:
+      unknown_res = cli_main.dispatch_with_result("unknown-cmd", self.adapter)
+      self.assertEqual(unknown_res.exit_code, exit_codes.USAGE)
+      self.assertEqual(
+          unknown_res.error, "runner: unsupported command 'unknown-cmd'"
+      )
       self.assertEqual(
           cli_main.dispatch("unknown-cmd", self.adapter),
           exit_codes.USAGE,
       )
       mock_init.assert_not_called()
+
+  def test_dispatch_with_result_propagates_command_result(self) -> None:
+    clean_no_fix = DispatchResult(exit_codes.FAILED, None)
+    with mock.patch.object(fix, "run_with_result", return_value=clean_no_fix):
+      self.assertEqual(
+          cli_main.dispatch_with_result(
+              "fix",
+              self.adapter,
+              repo=self.repo_dir,
+              finding=self.finding_path,
+              auto_init=False,
+          ),
+          clean_no_fix,
+      )
+      self.assertEqual(
+          cli_main.dispatch(
+              "fix",
+              self.adapter,
+              repo=self.repo_dir,
+              finding=self.finding_path,
+              auto_init=False,
+          ),
+          exit_codes.FAILED,
+      )
+
+    verify_failure = DispatchResult(
+        exit_codes.FAILED, "timeout: 'cm verify' timed out"
+    )
+    with mock.patch.object(
+        verify, "run_with_result", return_value=verify_failure
+    ):
+      self.assertEqual(
+          cli_main.dispatch_with_result(
+              "verify",
+              self.adapter,
+              repo=self.repo_dir,
+              finding=self.finding_path,
+              auto_init=False,
+          ),
+          verify_failure,
+      )
 
 
 class TestConfigureLogging(unittest.TestCase):

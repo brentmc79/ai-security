@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/find-diff/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/find-diff/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/fix/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/fix/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/verify/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/verify/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/runner-attribution/spec.md#req-0001
@@ -42,6 +43,7 @@ import subprocess
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from codemender import timeouts as _timeouts
+from codemender.log_format import format_source_error
 
 
 logger = logging.getLogger(__name__)
@@ -189,6 +191,7 @@ class CmResult:
     stderr: Everything `cm` wrote to stderr. Kept separate from stdout.
     tokens: Token counts parsed from the output.
     error: Why `cm` could not be started or did not finish, or None.
+    timed_out: True when the `cm` subprocess exceeded its timeout.
   """
 
   args: Tuple[str, ...]
@@ -197,11 +200,35 @@ class CmResult:
   stderr: str
   tokens: TokenUsage
   error: Optional[str] = None
+  timed_out: bool = False
 
   @property
   def ok(self) -> bool:
     """True when `cm` ran to completion and exited 0."""
     return self.error is None and self.exit_code == 0
+
+
+def classify_cm_result(result: CmResult, label: str) -> str:
+  """Returns a runner-authored source-prefixed error summary for a failed `CmResult`.
+
+  Never embeds raw `cm` stdout or stderr; those remain in stderr / `runner.log`.
+
+  Args:
+    result: The failed `CmResult` to classify.
+    label: Short command label (for example `"cm fix"` or `"cm find --diff"`).
+
+  Returns:
+    A single-line `<source>: <summary>` string with source `"timeout"` or `"cm"`.
+  """
+  if result.timed_out or (result.error or "").startswith("timed out"):
+    return format_source_error("timeout", f"'{label}' timed out")
+  if result.error:
+    return format_source_error("cm", f"'{label}' failed to start")
+  if result.exit_code != 0:
+    return format_source_error(
+        "cm", f"'{label}' exited with code {result.exit_code}"
+    )
+  return format_source_error("cm", f"'{label}' failed")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -416,6 +443,7 @@ class CmAdapter:
           stderr=stderr,
           tokens=parse_token_usage(stdout + "\n" + stderr),
           error=f"timed out after {timeout_sec} s",
+          timed_out=True,
       )
     except (OSError, subprocess.SubprocessError) as exc:
       return CmResult(
@@ -469,15 +497,15 @@ class CmAdapter:
     return self._version
 
   # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
-  def list_findings(
+  def list_findings_with_error(
       self,
       timeout_sec: float = _timeouts.CM_REPORT_TIMEOUT_SEC,
       *,
       cwd: Optional[str] = None,
-  ) -> Optional[Dict[str, Finding]]:
-    """Returns every finding in `cm`'s local database, keyed by `finding_id`.
+  ) -> Tuple[Optional[Dict[str, Finding]], Optional[str]]:
+    """Returns `(findings, error)` from `cm report --format json` without shared state.
 
-    Reads `cm report --format json`. On `cm` 0.11.0 that prints a JSON array on
+    Reads `cm report --format json`. On `cm` 0.11.0+ that prints a JSON array on
     stdout, one object per finding with snake_case keys (`[]` when there are
     none), and only log lines on stderr. Without `cm init` it exits 1.
 
@@ -487,8 +515,8 @@ class CmAdapter:
         overlay stays scoped to the target repository.
 
     Returns:
-      Each `Finding` keyed by `finding_id`, or None, with the reason logged, if
-      `cm` failed or printed something else.
+      `(findings_dict, None)` on success, or `(None, error)` with a
+      runner-authored, source-prefixed error summary (and the detail logged).
     """
     result = self.run(
         ["report", "--format", "json"], cwd=cwd, timeout_sec=timeout_sec
@@ -504,35 +532,61 @@ class CmAdapter:
           result.error,
           result.stderr.rstrip(),
       )
-      return None
+      return None, classify_cm_result(result, "cm report --format json")
     try:
       raw_findings = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
       logger.error("'cm report --format json' did not print JSON: %s", exc)
-      return None
+      return None, format_source_error(
+          "cm", "'cm report --format json' produced invalid JSON"
+      )
     if not isinstance(raw_findings, list):
       logger.error(
           "'cm report --format json' printed a JSON %s, not a list of"
           " findings.",
           type(raw_findings).__name__,
       )
-      return None
+      return None, format_source_error(
+          "cm",
+          f"'cm report --format json' returned JSON"
+          f" {type(raw_findings).__name__}, expected list",
+      )
     findings: Dict[str, Finding] = {}
     for item in raw_findings:
       if isinstance(item, dict):
         finding = Finding.from_report_item(item)
         if finding is not None:
           findings[finding.finding_id] = finding
-    return findings
+    return findings, None
 
   # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
-  def import_finding(
+  def list_findings(
+      self,
+      timeout_sec: float = _timeouts.CM_REPORT_TIMEOUT_SEC,
+      *,
+      cwd: Optional[str] = None,
+  ) -> Optional[Dict[str, Finding]]:
+    """Returns every finding in `cm`'s local database, keyed by `finding_id`.
+
+    Args:
+      timeout_sec: Seconds to wait for `cm`.
+      cwd: Optional working directory (`--repo`) so `cm`'s project-config
+        overlay stays scoped to the target repository.
+
+    Returns:
+      Each `Finding` keyed by `finding_id`, or None, with the reason logged, if
+      `cm` failed or printed something else.
+    """
+    return self.list_findings_with_error(timeout_sec, cwd=cwd)[0]
+
+  # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
+  def import_finding_with_error(
       self,
       finding_file: str,
       project_dir: str,
       timeout_sec: float = _timeouts.CM_REPORT_TIMEOUT_SEC,
-  ) -> Optional[Finding]:
-    """Imports one finding into `cm`'s database and returns the `Finding`.
+  ) -> Tuple[Optional[Finding], Optional[str]]:
+    """Imports one finding into `cm`'s database and returns `(finding, error)`.
 
     `cm fix` and `cm verify` take the ID of a finding already in `cm`'s
     database, not a file. `cm report import` accepts a JSON or SARIF file, but
@@ -547,12 +601,14 @@ class CmAdapter:
       timeout_sec: Seconds to wait for each `cm` call.
 
     Returns:
-      The newly imported `Finding`, or None, with the reason logged, if any
-      step failed or the import did not add exactly one finding.
+      `(finding, None)` on success, or `(None, error)` with a runner-authored,
+      source-prefixed error summary (and the detail logged).
     """
-    before = self.list_findings(timeout_sec, cwd=project_dir)
+    before, err = self.list_findings_with_error(timeout_sec, cwd=project_dir)
     if before is None:
-      return None
+      return None, err or format_source_error(
+          "cm", "'cm report --format json' failed"
+      )
 
     result = self.run(
         ["report", "import", "-f", finding_file, "-p", project_dir],
@@ -571,11 +627,13 @@ class CmAdapter:
           result.error,
           result.stderr.rstrip(),
       )
-      return None
+      return None, classify_cm_result(result, "cm report import")
 
-    after = self.list_findings(timeout_sec, cwd=project_dir)
+    after, err = self.list_findings_with_error(timeout_sec, cwd=project_dir)
     if after is None:
-      return None
+      return None, err or format_source_error(
+          "cm", "'cm report --format json' failed"
+      )
     new_ids = sorted(set(after) - set(before))
     if len(new_ids) != 1:
       logger.error(
@@ -584,8 +642,67 @@ class CmAdapter:
           len(new_ids),
           ", ".join(new_ids) or "none",
       )
-      return None
-    return after[new_ids[0]]
+      return None, format_source_error(
+          "cm",
+          f"'cm report import' added {len(new_ids)} finding(s); expected 1",
+      )
+    return after[new_ids[0]], None
+
+  # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
+  def import_finding(
+      self,
+      finding_file: str,
+      project_dir: str,
+      timeout_sec: float = _timeouts.CM_REPORT_TIMEOUT_SEC,
+  ) -> Optional[Finding]:
+    """Imports one finding into `cm`'s database and returns the `Finding`.
+
+    Args:
+      finding_file: Path to a JSON or SARIF file holding exactly one finding.
+      project_dir: The repository the finding's file paths are relative to.
+      timeout_sec: Seconds to wait for each `cm` call.
+
+    Returns:
+      The newly imported `Finding`, or None, with the reason logged, if any
+      step failed or the import did not add exactly one finding.
+    """
+    return self.import_finding_with_error(
+        finding_file, project_dir, timeout_sec
+    )[0]
+
+  # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
+  def get_finding_with_error(
+      self,
+      finding_id: str,
+      timeout_sec: float = _timeouts.CM_REPORT_TIMEOUT_SEC,
+      *,
+      cwd: Optional[str] = None,
+  ) -> Tuple[Optional[Finding], Optional[str]]:
+    """Returns `(finding, error)` from `cm report --format json`.
+
+    `cm fix` and `cm verify` exit 0 whatever the outcome, so their result has to
+    be read from the finding's status afterwards.
+
+    Args:
+      finding_id: The finding to look up.
+      timeout_sec: Seconds to wait for `cm`.
+      cwd: Optional working directory (`--repo`) for `cm report`.
+
+    Returns:
+      `(finding, None)` on success, or `(None, error)` with a runner-authored,
+      source-prefixed error summary (and the detail logged).
+    """
+    findings, err = self.list_findings_with_error(timeout_sec, cwd=cwd)
+    if findings is None:
+      return None, err or format_source_error(
+          "cm", "'cm report --format json' failed"
+      )
+    if finding_id not in findings:
+      logger.error("Finding %s is not in cm's database.", finding_id)
+      return None, format_source_error(
+          "cm", "finding not found in cm database"
+      )
+    return findings[finding_id], None
 
   # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
   def get_finding(
@@ -597,9 +714,6 @@ class CmAdapter:
   ) -> Optional[Finding]:
     """Returns one `Finding` from `cm report --format json`.
 
-    `cm fix` and `cm verify` exit 0 whatever the outcome, so their result has to
-    be read from the finding's status afterwards.
-
     Args:
       finding_id: The finding to look up.
       timeout_sec: Seconds to wait for `cm`.
@@ -609,13 +723,7 @@ class CmAdapter:
       The `Finding`, or None, with the reason logged, if `cm` failed or the
       finding is not in its database.
     """
-    findings = self.list_findings(timeout_sec, cwd=cwd)
-    if findings is None:
-      return None
-    if finding_id not in findings:
-      logger.error("Finding %s is not in cm's database.", finding_id)
-      return None
-    return findings[finding_id]
+    return self.get_finding_with_error(finding_id, timeout_sec, cwd=cwd)[0]
 
 
 def _normalise_version(raw: Optional[str]) -> Optional[str]:

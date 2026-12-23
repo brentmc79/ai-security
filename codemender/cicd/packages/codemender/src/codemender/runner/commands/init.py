@@ -58,6 +58,9 @@ from typing import Optional
 
 from codemender import timeouts
 from codemender.cm import CmAdapter
+from codemender.cm import classify_cm_result
+from codemender.log_format import format_source_error
+from codemender.runner import DispatchResult
 from codemender.runner import config
 from codemender.runner import exit_codes
 from codemender.runner.events import EventEmitter
@@ -112,6 +115,55 @@ def config_from_args(args: argparse.Namespace) -> InitConfig:
 
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0009
+def run_with_result(
+    cfg: InitConfig,
+    adapter: CmAdapter,
+    emitter: Optional[EventEmitter] = None,
+) -> DispatchResult:
+  """Runs the setup steps in order and returns a classified `DispatchResult`.
+
+  Args:
+    cfg: What to set up.
+    adapter: The cm found and checked by `main`.
+    emitter: Destination for `check` events, or None to log checks to stderr.
+
+  Returns:
+    `DispatchResult(exit_codes.OK, None)` when every check passed, or a
+    `DispatchResult` with `exit_codes.USAGE`/`exit_codes.FAILED` and a
+    runner-authored, source-prefixed error summary on failure.
+  """
+  err = cfg.validate()
+  if err != exit_codes.OK:
+    return DispatchResult(
+        err, format_source_error("runner", "--repo is not a directory")
+    )
+  repo = cfg.repo
+
+  _report_cm(adapter, emitter)
+
+  # Detect whether a global config already existed before step 2 so step 3
+  # warns only when overwriting a pre-existing config, not the stock file
+  # `cm init` just created on a fresh home directory.
+  had_existing_config = os.path.lexists(cm_config_path())
+
+  # `cm` gets the runner's own environment. `init` never starts `cm`'s agent,
+  # so there is no untrusted code to keep secrets away from.
+  init_err = _run_init(repo, adapter, emitter)
+  if init_err is not None:
+    return DispatchResult(exit_codes.FAILED, init_err)
+  config_err = _write_config(
+      repo, emitter, warn_on_overwrite=had_existing_config
+  )
+  if config_err is not None:
+    return DispatchResult(exit_codes.FAILED, config_err)
+  verify_err = _verify_init(repo, adapter, emitter)
+  if verify_err is not None:
+    return DispatchResult(exit_codes.FAILED, verify_err)
+  return DispatchResult(exit_codes.OK, None)
+
+
+# Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0009
 def run(
     cfg: InitConfig,
     adapter: CmAdapter,
@@ -128,29 +180,7 @@ def run(
     `exit_codes.OK` when every check passed, `exit_codes.FAILED` when one
     failed, `exit_codes.USAGE` when `--repo` is not a directory.
   """
-  err = cfg.validate()
-  if err != exit_codes.OK:
-    return err
-  repo = cfg.repo
-
-  _report_cm(adapter, emitter)
-
-  # Detect whether a global config already existed before step 2 so step 3
-  # warns only when overwriting a pre-existing config, not the stock file
-  # `cm init` just created on a fresh home directory.
-  had_existing_config = os.path.lexists(cm_config_path())
-
-  # `cm` gets the runner's own environment. `init` never starts `cm`'s agent,
-  # so there is no untrusted code to keep secrets away from.
-  if not _run_init(repo, adapter, emitter):
-    return exit_codes.FAILED
-  if not _write_config(
-      repo, emitter, warn_on_overwrite=had_existing_config
-  ):
-    return exit_codes.FAILED
-  if not _verify_init(repo, adapter, emitter):
-    return exit_codes.FAILED
-  return exit_codes.OK
+  return run_with_result(cfg, adapter, emitter).exit_code
 
 
 def _check(
@@ -186,13 +216,14 @@ def _report_cm(
 
 def _run_init(
     repo: Path, adapter: CmAdapter, emitter: Optional[EventEmitter] = None
-) -> bool:
+) -> str | None:
   """Step 2: create `cm`'s workspace with `cm init`, only when it is missing.
 
   See the module docstring for why an existing config is not overwritten here.
 
   Returns:
-    True if the config file exists afterwards.
+    `None` if the config file exists afterwards, or a source-prefixed error
+    summary on failure.
   """
   config_path = cm_config_path()
   if config_path.is_file():
@@ -202,7 +233,7 @@ def _run_init(
         PASS,
         f"{config_path} already exists; skipped 'cm init'",
     )
-    return True
+    return None
   result = adapter.run(
       ["init"], cwd=str(repo), timeout_sec=timeouts.CM_INIT_TIMEOUT_SEC
   )
@@ -219,14 +250,18 @@ def _run_init(
     _check(
         emitter, "cm_workspace", FAIL, f"'cm init' did not create {config_path}"
     )
-    return False
+    if not result.ok:
+      return classify_cm_result(result, "cm init")
+    return format_source_error(
+        "cm", "'cm init' did not create ~/.codemender/config.yaml"
+    )
   _check(
       emitter,
       "cm_workspace",
       RECOVERED,
       f"created {config_path} with 'cm init'",
   )
-  return True
+  return None
 
 
 def _write_config(
@@ -234,7 +269,7 @@ def _write_config(
     emitter: Optional[EventEmitter] = None,
     *,
     warn_on_overwrite: bool = True,
-) -> bool:
+) -> str | None:
   """Step 3: write the clean global baseline config, then read it back.
 
   `write_codemender_config` catches its own write errors and only logs them,
@@ -247,7 +282,8 @@ def _write_config(
   as its agent has no network tools.
 
   Returns:
-    True if the config was rewritten and points at `repo`.
+    `None` if the config was rewritten and points at `repo`, or a
+    source-prefixed error summary on failure.
   """
   config_path = cm_config_path()
   before = _file_identity(config_path)
@@ -259,7 +295,9 @@ def _write_config(
     # Any other error is reported as a failed check, not a traceback.
     logger.exception("Writing %s failed.", config_path)
     _check(emitter, "cm_config", FAIL, f"could not write {config_path}")
-    return False
+    return format_source_error(
+        "runner", "failed to write ~/.codemender/config.yaml"
+    )
   settings = _read_back(config_path, before, repo)
   if settings is None:
     _check(
@@ -268,15 +306,17 @@ def _write_config(
         FAIL,
         f"{config_path} was not updated for {repo}",
     )
-    return False
+    return format_source_error(
+        "runner", "failed to verify ~/.codemender/config.yaml after writing"
+    )
   _check(emitter, "cm_config", PASS, _describe(repo, settings))
-  return True
+  return None
 
 
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
 def _verify_init(
     repo: Path, adapter: CmAdapter, emitter: Optional[EventEmitter] = None
-) -> bool:
+) -> str | None:
   """Step 4: `cm`'s own check of the setup, `cm init --verify`.
 
   It exits 0 even when one of its checks fails, so the result is read from
@@ -291,7 +331,8 @@ def _verify_init(
   that credentials work; that shows up at the first model call.
 
   Returns:
-    True if `cm` exited 0 and its summary line reports no failed checks.
+    `None` if `cm` exited 0 and its summary line reports no failed checks, or
+    a source-prefixed error summary on failure.
   """
   result = adapter.run(
       ["init", "--verify"],
@@ -306,7 +347,7 @@ def _verify_init(
         FAIL,
         f"'cm init --verify' failed: {result.error}",
     )
-    return False
+    return classify_cm_result(result, "cm init --verify")
   report = result.stdout.rstrip()
 
   summary = _verify_summary(result.stdout)
@@ -325,7 +366,9 @@ def _verify_init(
         FAIL,
         "no summary line in the output of 'cm init --verify'",
     )
-    return False
+    return format_source_error(
+        "cm", "'cm init --verify' produced no summary line"
+    )
   if result.exit_code != 0:
     # Not seen on cm 0.9.0; treated as a failure in case a later version
     # starts using its exit code.
@@ -341,14 +384,17 @@ def _verify_init(
         FAIL,
         f"'cm init --verify' exited {result.exit_code}: {summary}",
     )
-    return False
-  if _failed_count(summary) > 0:
+    return classify_cm_result(result, "cm init --verify")
+  failed_count = _failed_count(summary)
+  if failed_count > 0:
     logger.error("'cm init --verify' reported a failed check:\n%s", report)
     _check(emitter, "cm_verify", FAIL, summary)
-    return False
+    return format_source_error(
+        "cm", f"'cm init --verify' reported {failed_count} failed check(s)"
+    )
   logger.info("'cm init --verify' report:\n%s", report)
   _check(emitter, "cm_verify", PASS, summary)
-  return True
+  return None
 
 
 # The summary line of `cm init --verify`, e.g. "  Results: 4 passed, 4 warnings".

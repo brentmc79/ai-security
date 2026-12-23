@@ -39,6 +39,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -50,7 +51,11 @@ import time
 import unittest
 from unittest import mock
 
+from codemender.log_format import extract_error_source
 from launcher.base import Launcher
+from launcher.base import LauncherError
+from launcher.base import is_clean_no_fix_receipt
+from launcher.cache import ExecutionReceipt
 from launcher.cache import create_repo_bundle
 from launcher.cache import LocalArtifactCache
 from launcher.cache import RunManifest
@@ -131,6 +136,11 @@ if cmd == "find":
         Path(started_marker).write_text("started", encoding="utf-8")
         time.sleep(10)
 
+    find_mode = os.environ.get("FAKE_CM_FIND_MODE", "success")
+    if find_mode == "error":
+        print("RAW_FIND_STDERR_LINE_1\\nRAW_FIND_STDERR_LINE_2", file=sys.stderr)
+        sys.exit(1)
+
     print("Impact-Aware PR Delta Scan: differential scan completed")
     sys.exit(0)
 
@@ -179,6 +189,21 @@ if cmd == "fix":
     record_invocation()
     # cm fix -y --bypass-warning <finding_id>
     target_id = args[-1]
+    fix_mode = os.environ.get("FAKE_CM_FIX_MODE", "success")
+    if fix_mode == "error":
+        print("RAW_CM_FIX_STDERR_LINE_1\\nRAW_CM_FIX_STDERR_LINE_2", file=sys.stderr)
+        sys.exit(1)
+    if fix_mode == "no_fix":
+        print(f"Could not synthesize a fix for {{target_id}}")
+        sys.exit(0)
+    if fix_mode == "fixed_empty_diff":
+        state = load_state()
+        for item in state.get("findings", []):
+            if item.get("finding_id") == target_id:
+                item["status"] = "FIXED"
+        save_state(state)
+        print(f"Claimed FIXED without modifying files for {{target_id}}")
+        sys.exit(0)
     target_file = Path("src/main.py")
     if target_file.exists():
         target_file.write_text(
@@ -197,6 +222,10 @@ if cmd == "verify":
     record_invocation()
     # cm verify -y --bypass-warning <finding_id>
     target_id = args[-1]
+    verify_mode = os.environ.get("FAKE_CM_VERIFY_MODE", "success")
+    if verify_mode == "error":
+        print("RAW_CM_VERIFY_STDERR_LINE_1\\nRAW_CM_VERIFY_STDERR_LINE_2", file=sys.stderr)
+        sys.exit(1)
     state = load_state()
     target_status = os.environ.get("FAKE_CM_VERIFY_STATUS", "DISMISSED")
     dismiss_reason = os.environ.get("FAKE_CM_DISMISS_REASON", "Sanitized input parameter")
@@ -233,6 +262,54 @@ class _SimulatedHostLauncher(Launcher):
   ) -> int:
     del task_id, timeout_seconds
     return self.simulated_exit_code
+
+
+class _SubprocessHostLauncher(Launcher):
+  """Host launcher harness executing the real `cm-worker` subprocess."""
+
+  def __init__(
+      self,
+      cache: LocalArtifactCache,
+      cache_dir: Path,
+      work_root: Path,
+      env: dict[str, str],
+  ) -> None:
+    super().__init__(cache=cache)
+    self._cache_dir = cache_dir
+    self._work_root = work_root
+    self._env = dict(env)
+
+  def stop(self) -> None:
+    pass
+
+  def _dispatch_worker(
+      self, task_id: str, timeout_seconds: int | None = None
+  ) -> int:
+    task_work_dir = self._work_root / task_id
+    cmd = [
+        sys.executable,
+        "-m",
+        "launcher.worker",
+        "--cache-uri",
+        self._cache_dir.as_uri(),
+        "--task-id",
+        task_id,
+        "--work-dir",
+        str(task_work_dir),
+    ]
+    proc = subprocess.run(
+        cmd,
+        env=self._env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds or 60,
+        check=False,
+    )
+    if proc.stdout:
+      raise AssertionError(
+          f"cm-worker violated zero-stdout purity for {task_id}: {proc.stdout!r}"
+      )
+    return proc.returncode
 
 
 class TestCmWorkerE2E(unittest.TestCase):
@@ -620,9 +697,11 @@ class TestCmWorkerE2E(unittest.TestCase):
     self.assertEqual(worker_receipt.status, "FAILURE")
     self.assertEqual(worker_receipt.exit_code, 143)
     self.assertIn("log", worker_receipt.artifacts)
+    self.assertEqual(extract_error_source(worker_receipt.error), "runner")
     self.assertIn(
         "Task preempted by signal SIGTERM", worker_receipt.error or ""
     )
+    self.assertNotIn("\n", worker_receipt.error or "")
 
     # Host Launcher verification: when host receives timeout (124), it preserves worker's 143 receipt
     host_launcher = _SimulatedHostLauncher(
@@ -635,6 +714,7 @@ class TestCmWorkerE2E(unittest.TestCase):
     self.assertEqual(host_receipt.exit_code, 143)
     self.assertEqual(host_receipt.artifacts, worker_receipt.artifacts)
     self.assertEqual(host_receipt.error, worker_receipt.error)
+    self.assertEqual(extract_error_source(host_receipt.error), "runner")
 
   def test_track_4_2_pr_modifying_codemender_yaml_clean_scratch_tree(
       self,
@@ -733,6 +813,243 @@ class TestCmWorkerE2E(unittest.TestCase):
         ]
         self.assertTrue(seen, "the stub `cm` was never invoked")
         self.assertEqual(set(seen), {expected})
+
+  def _stage_single_finding(self, finding_id: str = "finding-001") -> str:
+    """Stages a valid single-finding SARIF into `self.cache`."""
+    finding_sarif_file = self.temp_path / f"{finding_id}.sarif"
+    single_finding_sarif = {
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "CodeMender", "version": "0.16.0"}},
+            "results": [{
+                "ruleId": "CWE-78",
+                "message": {"text": "OS Command Injection in ping()"},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "src/main.py"},
+                        "region": {"startLine": 2, "endLine": 2},
+                    }
+                }],
+            }],
+        }],
+    }
+    finding_sarif_file.write_text(
+        json.dumps(single_finding_sarif), encoding="utf-8"
+    )
+    return self.cache.put_finding(finding_id, finding_sarif_file)
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_e2e_worker_launcher_clean_no_fix_vs_classified_failures(
+      self,
+  ) -> None:
+    """End-to-end Worker + Launcher classification for fix, find-diff, and verify."""
+    repo_dir = self._setup_git_repository()
+    self._create_and_stage_repo_archive(repo_dir)
+    self._stage_single_finding("finding-001")
+
+    # 1. Clean `fix` no-fix: receipt.error is None and runner.log tail is NOT spilled.
+    env_no_fix = self._build_worker_env()
+    env_no_fix["FAKE_CM_FIX_MODE"] = "no_fix"
+    launcher_no_fix = _SubprocessHostLauncher(
+        cache=self.cache,
+        cache_dir=self.cache_dir,
+        work_root=self.temp_path / "work-no-fix",
+        env=env_no_fix,
+    )
+    stderr_buf = io.StringIO()
+    with mock.patch.object(sys, "stderr", stderr_buf):
+      outcomes = list(launcher_no_fix.fix(finding_ids=["finding-001"]))
+    self.assertEqual(len(outcomes), 1)
+    no_fix_outcome = outcomes[0]
+    self.assertFalse(no_fix_outcome.ok)
+    self.assertEqual(no_fix_outcome.diff, "")
+    self.assertEqual(no_fix_outcome.receipt.status, "FAILURE")
+    self.assertEqual(no_fix_outcome.receipt.exit_code, 3)
+    self.assertIsNone(no_fix_outcome.receipt.error)
+    self.assertEqual(no_fix_outcome.error, "")
+    self.assertTrue(is_clean_no_fix_receipt(no_fix_outcome.receipt))
+    self.assertNotIn("=== [runner.log tail:", stderr_buf.getvalue())
+
+    # 2. Non-clean `fix` exit 3 (cm fix error): receipt.error has cm: prefix,
+    # omits raw cm stderr, and Launcher spills runner.log tail to stderr.
+    env_fix_err = self._build_worker_env()
+    env_fix_err["FAKE_CM_FIX_MODE"] = "error"
+    launcher_fix_err = _SubprocessHostLauncher(
+        cache=self.cache,
+        cache_dir=self.cache_dir,
+        work_root=self.temp_path / "work-fix-err",
+        env=env_fix_err,
+    )
+    stderr_buf = io.StringIO()
+    with mock.patch.object(sys, "stderr", stderr_buf):
+      err_outcomes = list(launcher_fix_err.fix(finding_ids=["finding-001"]))
+    self.assertEqual(len(err_outcomes), 1)
+    fix_err_outcome = err_outcomes[0]
+    self.assertFalse(fix_err_outcome.ok)
+    self.assertEqual(fix_err_outcome.receipt.status, "FAILURE")
+    self.assertEqual(fix_err_outcome.receipt.exit_code, 3)
+    self.assertEqual(extract_error_source(fix_err_outcome.receipt.error), "cm")
+    self.assertEqual(fix_err_outcome.error, fix_err_outcome.receipt.error)
+    self.assertNotIn("\n", fix_err_outcome.error)
+    self.assertNotIn("RAW_CM_FIX_STDERR_LINE_1", fix_err_outcome.error)
+    self.assertFalse(is_clean_no_fix_receipt(fix_err_outcome.receipt))
+    spilled = stderr_buf.getvalue()
+    self.assertIn("=== [runner.log tail: fix-finding-001", spilled)
+    self.assertIn("RAW_CM_FIX_STDERR_LINE_1", spilled)
+
+    # 3. Contradictory FIXED status with empty working-tree diff -> cm: failure,
+    # NOT clean no-fix, and spills runner.log tail.
+    env_empty_diff = self._build_worker_env()
+    env_empty_diff["FAKE_CM_FIX_MODE"] = "fixed_empty_diff"
+    launcher_empty_diff = _SubprocessHostLauncher(
+        cache=self.cache,
+        cache_dir=self.cache_dir,
+        work_root=self.temp_path / "work-fix-empty-diff",
+        env=env_empty_diff,
+    )
+    stderr_buf = io.StringIO()
+    with mock.patch.object(sys, "stderr", stderr_buf):
+      empty_diff_outcomes = list(
+          launcher_empty_diff.fix(finding_ids=["finding-001"])
+      )
+    self.assertEqual(len(empty_diff_outcomes), 1)
+    empty_diff_outcome = empty_diff_outcomes[0]
+    self.assertFalse(empty_diff_outcome.ok)
+    self.assertEqual(empty_diff_outcome.receipt.exit_code, 3)
+    self.assertEqual(
+        extract_error_source(empty_diff_outcome.receipt.error), "cm"
+    )
+    self.assertEqual(empty_diff_outcome.error, empty_diff_outcome.receipt.error)
+    self.assertIn("=== [runner.log tail: fix-finding-001", stderr_buf.getvalue())
+
+    # 4. Non-clean `find-diff` exit 3: LauncherError carries leading `cm:` tag,
+    # omits raw cm stderr from LauncherError, and spills runner.log tail.
+    env_find_err = self._build_worker_env()
+    env_find_err["FAKE_CM_FIND_MODE"] = "error"
+    launcher_find_err = _SubprocessHostLauncher(
+        cache=self.cache,
+        cache_dir=self.cache_dir,
+        work_root=self.temp_path / "work-find-err",
+        env=env_find_err,
+    )
+    stderr_buf = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", stderr_buf),
+        self.assertRaises(LauncherError) as exc_ctx,
+    ):
+      launcher_find_err.find(repo_dir, base_ref="main")
+    self.assertEqual(extract_error_source(str(exc_ctx.exception)), "cm")
+    self.assertIn("cm:", str(exc_ctx.exception))
+    self.assertNotIn("RAW_FIND_STDERR_LINE_1", str(exc_ctx.exception))
+    self.assertIn("=== [runner.log tail: find", stderr_buf.getvalue())
+    self.assertIn("RAW_FIND_STDERR_LINE_1", stderr_buf.getvalue())
+
+    # 5. Non-clean `verify` exit 3: VerifyOutcome preserves cm: error and spills tail.
+    env_verify_err = self._build_worker_env()
+    env_verify_err["FAKE_CM_VERIFY_MODE"] = "error"
+    launcher_verify_err = _SubprocessHostLauncher(
+        cache=self.cache,
+        cache_dir=self.cache_dir,
+        work_root=self.temp_path / "work-verify-err",
+        env=env_verify_err,
+    )
+    stderr_buf = io.StringIO()
+    with mock.patch.object(sys, "stderr", stderr_buf):
+      verify_outcomes = list(
+          launcher_verify_err.verify(repo_dir, finding_ids=["finding-001"])
+      )
+    self.assertEqual(len(verify_outcomes), 1)
+    verify_outcome = verify_outcomes[0]
+    self.assertFalse(verify_outcome.ok)
+    self.assertEqual(verify_outcome.status, "ERROR")
+    self.assertEqual(verify_outcome.receipt.exit_code, 3)
+    self.assertEqual(extract_error_source(verify_outcome.receipt.error), "cm")
+    self.assertEqual(verify_outcome.error, verify_outcome.receipt.error)
+    self.assertNotIn("RAW_CM_VERIFY_STDERR_LINE_1", verify_outcome.error)
+    self.assertIn(
+        "=== [runner.log tail: verify-finding-001", stderr_buf.getvalue()
+    )
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_e2e_older_worker_compatibility(
+      self,
+  ) -> None:
+    """Verifies Launcher compatibility with older Worker receipts (`error=None`)."""
+    repo_dir = self._setup_git_repository()
+    self._create_and_stage_repo_archive(repo_dir)
+    self._stage_single_finding("finding-001")
+
+    # 1. Older Worker image emitting exit_code=3, error=None for fix:
+    # treated as clean no-fix with runner.log tail spill suppressed.
+    self.cache.put_bytes(
+        "tasks/fix-finding-001/output/runner.log",
+        b"older worker fix diagnostic line\n",
+    )
+    self.cache.put_receipt(
+        "fix-finding-001",
+        ExecutionReceipt(
+            status="FAILURE",
+            exit_code=3,
+            command="fix",
+            task_id="fix-finding-001",
+            started_at="2026-01-01T00:00:00Z",
+            completed_at="2026-01-01T00:00:05Z",
+            duration_seconds=5.0,
+            artifacts={"log": "tasks/fix-finding-001/output/runner.log"},
+            error=None,
+        ),
+    )
+    legacy_fix_launcher = _SimulatedHostLauncher(
+        cache=self.cache, simulated_exit_code=3
+    )
+    stderr_buf = io.StringIO()
+    with mock.patch.object(sys, "stderr", stderr_buf):
+      fix_outcomes = list(legacy_fix_launcher.fix(finding_ids=["finding-001"]))
+    self.assertEqual(len(fix_outcomes), 1)
+    self.assertEqual(fix_outcomes[0].receipt.exit_code, 3)
+    self.assertIsNone(fix_outcomes[0].receipt.error)
+    self.assertEqual(fix_outcomes[0].error, "")
+    self.assertNotIn("=== [runner.log tail:", stderr_buf.getvalue())
+
+    # 2. Older Worker image emitting exit_code=3, error=None for find-diff:
+    # Launcher.find() omits raw runner.log from LauncherError and spills tail.
+    self.cache.put_bytes(
+        "tasks/find/output/runner.log",
+        b"OLDER_WORKER_RAW_FIND_LOG_SECRET\n",
+    )
+    self.cache.put_receipt(
+        "find",
+        ExecutionReceipt(
+            status="FAILURE",
+            exit_code=3,
+            command="find-diff",
+            task_id="find",
+            started_at="2026-01-01T00:00:00Z",
+            completed_at="2026-01-01T00:00:05Z",
+            duration_seconds=5.0,
+            artifacts={"log": "tasks/find/output/runner.log"},
+            error=None,
+        ),
+    )
+    legacy_find_launcher = _SimulatedHostLauncher(
+        cache=self.cache, simulated_exit_code=3
+    )
+    stderr_buf = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", stderr_buf),
+        self.assertRaises(LauncherError) as exc_ctx,
+    ):
+      legacy_find_launcher.find(repo_dir, base_ref="main")
+    self.assertIsNone(extract_error_source(str(exc_ctx.exception)))
+    self.assertNotIn("OLDER_WORKER_RAW_FIND_LOG_SECRET", str(exc_ctx.exception))
+    self.assertIn("no error details recorded in receipt", str(exc_ctx.exception))
+    self.assertIn("OLDER_WORKER_RAW_FIND_LOG_SECRET", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

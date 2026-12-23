@@ -41,10 +41,12 @@ if _PKG_DIR not in sys.path:
   sys.path.insert(0, _PKG_DIR)
 
 from codemender.cm import CmAdapter, CmResult, TokenUsage
+from codemender.runner import DispatchResult
 from codemender.runner import __main__ as cli_main
 from codemender.runner import exit_codes
 from codemender.runner.commands import verify
 from codemender.runner.events import EventEmitter
+from codemender.vcs import git
 
 _SAMPLE_FINDING_PATH = (
     Path(__file__).resolve().parent / "testdata" / "cm_finding.json"
@@ -219,6 +221,20 @@ class VerifyTestBase(unittest.TestCase):
     }
     values.update(overrides)
     return verify.VerifyConfig(**values)
+
+  def execute_with_result(
+      self, cfg: verify.VerifyConfig, adapter: CmAdapter, stdin: str = ""
+  ) -> Tuple[DispatchResult, str, str]:
+    """Runs `verify.run_with_result` with the stream setup `cli/__main__.py` uses."""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
+        stderr
+    ), mock.patch.object(sys, "stdin", io.StringIO(stdin)):
+      cli_main.configure_logging("debug")
+      res = verify.run_with_result(cfg, adapter, EventEmitter(stream=stdout))
+    cli_main.configure_logging("info")
+    return res, stdout.getvalue(), stderr.getvalue()
 
   def execute(
       self, cfg: verify.VerifyConfig, adapter: CmAdapter, stdin: str = ""
@@ -646,6 +662,289 @@ class TestFailures(VerifyTestBase):
         FakeVerifyCm(verify_status="VERIFIED"),
         cfg=self.cfg(out=blocker / "nested"),
         expect_in_log="Could not write",
+    )
+
+
+class TestVerifyRunWithResult(VerifyTestBase):
+  """`verify.run_with_result` source classification and zero raw cm output."""
+
+  def _assert_classified(
+      self, res: DispatchResult, stdout: str, code: int, prefix: str, *forbidden
+  ):
+    self.assertEqual(res.exit_code, code)
+    self.assertEqual(stdout, "")
+    self.assertIsNotNone(res.error)
+    self.assertTrue(res.error.startswith(prefix), res.error)
+    self.assertNotIn("\n", res.error)
+    self.assertNotIn("\r", res.error)
+    for token in forbidden:
+      self.assertNotIn(token, res.error)
+
+  def test_success_returns_ok_and_none_error(self):
+    res, stdout, stderr = self.execute_with_result(
+        self.cfg(), FakeVerifyCm(verify_status="VERIFIED")
+    )
+    self.assertEqual(res, DispatchResult(exit_codes.OK, None), stderr)
+    self.assertEqual(len(stdout.splitlines()), 1)
+
+  def test_usage_and_preflight_and_temp_and_out_errors_return_runner(self):
+    # Usage errors
+    for label, cfg, stdin in [
+        ("missing_repo", self.cfg(repo=Path(self.tmp, "nope")), ""),
+        ("bad_json", self.cfg(finding=None), "{bad"),
+        ("two_results", self.cfg(finding=None), _sarif(2)),
+    ]:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_with_result(
+            cfg, FakeVerifyCm(), stdin=stdin
+        )
+        self._assert_classified(res, stdout, exit_codes.USAGE, "runner:")
+
+    # Non-git repo
+    plain = Path(self.tmp, "plain")
+    plain.mkdir()
+    res_plain, stdout_plain, _ = self.execute_with_result(
+        self.cfg(repo=plain), FakeVerifyCm()
+    )
+    self._assert_classified(
+        res_plain, stdout_plain, exit_codes.FAILED, "runner:"
+    )
+
+    # Uncommitted work
+    Path(self.repo, "dirty.txt").write_text("x", encoding="utf-8")
+    res_dirty, stdout_dirty, _ = self.execute_with_result(
+        self.cfg(), FakeVerifyCm()
+    )
+    self._assert_classified(
+        res_dirty, stdout_dirty, exit_codes.FAILED, "runner:"
+    )
+    Path(self.repo, "dirty.txt").unlink()
+
+    # TMPDIR inside repo
+    with mock.patch.object(tempfile, "tempdir", self.repo):
+      res_tmp, stdout_tmp, _ = self.execute_with_result(
+          self.cfg(finding=None), FakeVerifyCm(), stdin=_sarif()
+      )
+    self._assert_classified(res_tmp, stdout_tmp, exit_codes.FAILED, "runner:")
+
+    # --out write OSError
+    blocker = Path(self.tmp, "blocker")
+    blocker.write_text("file", encoding="utf-8")
+    res_out, stdout_out, _ = self.execute_with_result(
+        self.cfg(out=blocker / "nested"), FakeVerifyCm()
+    )
+    self._assert_classified(res_out, stdout_out, exit_codes.FAILED, "runner:")
+
+  def test_cm_and_timeout_failures_never_leak_raw_cm_output(self):
+    cases = [
+        (
+            "report_timeout",
+            FakeVerifyCm(
+                overrides={
+                    ("report", "--format"): CmResult(
+                        ("/fake/bin/cm", "report", "--format", "json"),
+                        None,
+                        "RAW_VER_OUT",
+                        "RAW_VER_ERR",
+                        TokenUsage(),
+                        error="timed out after 60.0 s",
+                        timed_out=True,
+                    )
+                }
+            ),
+            "timeout:",
+        ),
+        (
+            "import_timeout",
+            FakeVerifyCm(
+                overrides={
+                    ("report", "import"): CmResult(
+                        ("/fake/bin/cm", "report", "import"),
+                        None,
+                        "RAW_VER_OUT",
+                        "RAW_VER_ERR",
+                        TokenUsage(),
+                        error="timed out after 60.0 s",
+                        timed_out=True,
+                    )
+                }
+            ),
+            "timeout:",
+        ),
+        (
+            "verify_timeout",
+            FakeVerifyCm(
+                overrides={
+                    ("verify", "-y"): CmResult(
+                        ("/fake/bin/cm", "verify"),
+                        None,
+                        "RAW_VER_OUT",
+                        "RAW_VER_ERR",
+                        TokenUsage(),
+                        error="timed out after 3000.0 s",
+                        timed_out=True,
+                    )
+                }
+            ),
+            "timeout:",
+        ),
+        (
+            "import_nonzero",
+            FakeVerifyCm(
+                overrides={
+                    ("report", "import"): CmResult(
+                        ("/fake/bin/cm", "report", "import"),
+                        1,
+                        "RAW_VER_OUT",
+                        "RAW_VER_ERR\nline2",
+                        TokenUsage(),
+                    )
+                }
+            ),
+            "cm:",
+        ),
+        (
+            "verify_nonzero",
+            FakeVerifyCm(
+                overrides={
+                    ("verify", "-y"): CmResult(
+                        ("/fake/bin/cm", "verify"),
+                        2,
+                        "RAW_VER_OUT",
+                        "RAW_VER_ERR\n::error::boom",
+                        TokenUsage(),
+                    )
+                }
+            ),
+            "cm:",
+        ),
+        (
+            "verify_spawn_error",
+            FakeVerifyCm(
+                overrides={
+                    ("verify", "-y"): CmResult(
+                        ("/fake/bin/cm", "verify"),
+                        None,
+                        "RAW_VER_OUT",
+                        "RAW_VER_ERR",
+                        TokenUsage(),
+                        error="could not run: ENOENT",
+                    )
+                }
+            ),
+            "cm:",
+        ),
+    ]
+    for label, adapter, prefix in cases:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_with_result(self.cfg(), adapter)
+        self._assert_classified(
+            res,
+            stdout,
+            exit_codes.FAILED,
+            prefix,
+            "RAW_VER_OUT",
+            "RAW_VER_ERR",
+            "ENOENT",
+        )
+
+  def test_reset_working_tree_failure_classification_and_primary_error_precedence(
+      self,
+  ):
+    # cm verify succeeded, reset_working_tree failed -> runner:
+    with mock.patch.object(git, "reset_working_tree", return_value=False):
+      res_runner, stdout_runner, _ = self.execute_with_result(
+          self.cfg(), FakeVerifyCm(verify_status="VERIFIED")
+      )
+    self._assert_classified(
+        res_runner, stdout_runner, exit_codes.FAILED, "runner:"
+    )
+
+    # cm verify timed out AND reset_working_tree failed -> preserves timeout:
+    timeout_adapter = FakeVerifyCm(
+        overrides={
+            ("verify", "-y"): CmResult(
+                ("/fake/bin/cm", "verify"),
+                None,
+                "RAW_OUT",
+                "RAW_ERR",
+                TokenUsage(),
+                error="timed out after 3000.0 s",
+                timed_out=True,
+            )
+        }
+    )
+    with mock.patch.object(git, "reset_working_tree", return_value=False):
+      res_to, stdout_to, _ = self.execute_with_result(
+          self.cfg(), timeout_adapter
+      )
+    self._assert_classified(
+        res_to, stdout_to, exit_codes.FAILED, "timeout:", "RAW_OUT", "RAW_ERR"
+    )
+
+    # cm verify exited non-zero AND reset_working_tree failed -> preserves cm:
+    cm_fail_adapter = FakeVerifyCm(
+        overrides={
+            ("verify", "-y"): CmResult(
+                ("/fake/bin/cm", "verify"),
+                1,
+                "RAW_OUT",
+                "RAW_ERR",
+                TokenUsage(),
+            )
+        }
+    )
+    with mock.patch.object(git, "reset_working_tree", return_value=False):
+      res_cm, stdout_cm, _ = self.execute_with_result(
+          self.cfg(), cm_fail_adapter
+      )
+    self._assert_classified(
+        res_cm, stdout_cm, exit_codes.FAILED, "cm:", "RAW_OUT", "RAW_ERR"
+    )
+
+  def test_missing_finding_and_post_verify_report_timeout(self):
+    class _MissingAfterVerifyCm(FakeVerifyCm):
+
+      def run(self, args, cwd=None, env=None, timeout_sec=None):
+        res = super().run(args, cwd=cwd, env=env, timeout_sec=timeout_sec)
+        if list(args)[:1] == ["verify"]:
+          self.findings.clear()
+        return res
+
+    res_missing, stdout_missing, _ = self.execute_with_result(
+        self.cfg(), _MissingAfterVerifyCm()
+    )
+    self._assert_classified(
+        res_missing, stdout_missing, exit_codes.FAILED, "cm:"
+    )
+
+    class _PostVerifyReportTimeoutCm(FakeVerifyCm):
+
+      def run(self, args, cwd=None, env=None, timeout_sec=None):
+        if list(args) == ["report", "--format", "json"] and any(
+            c["args"][:1] == ["verify"] for c in self.calls
+        ):
+          return CmResult(
+              ("/fake/bin/cm", *args),
+              None,
+              "RAW_POST_OUT",
+              "RAW_POST_ERR",
+              TokenUsage(),
+              error="timed out after 60.0 s",
+              timed_out=True,
+          )
+        return super().run(args, cwd=cwd, env=env, timeout_sec=timeout_sec)
+
+    res_to, stdout_to, _ = self.execute_with_result(
+        self.cfg(), _PostVerifyReportTimeoutCm()
+    )
+    self._assert_classified(
+        res_to,
+        stdout_to,
+        exit_codes.FAILED,
+        "timeout:",
+        "RAW_POST_OUT",
+        "RAW_POST_ERR",
     )
 
 

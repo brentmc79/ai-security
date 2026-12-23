@@ -41,10 +41,12 @@ if _PKG_DIR not in sys.path:
   sys.path.insert(0, _PKG_DIR)
 
 from codemender.cm import CmAdapter, CmResult, TokenUsage
+from codemender.runner import DispatchResult
 from codemender.runner import __main__ as cli_main
 from codemender.runner import exit_codes
 from codemender.runner.commands import fix
 from codemender.runner.events import EventEmitter
+from codemender.vcs import git
 
 _APP_PY = (
     "import os\n"
@@ -215,6 +217,20 @@ class FixTestBase(unittest.TestCase):
     values = {"finding": Path(self.finding), "repo": Path(self.repo), "out": None}
     values.update(overrides)
     return fix.FixConfig(**values)
+
+  def execute_with_result(
+      self, cfg: fix.FixConfig, adapter: CmAdapter, stdin: str = ""
+  ) -> Tuple[DispatchResult, str, str]:
+    """Runs `fix.run_with_result` with the stream setup `cli/__main__.py` uses."""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
+        stderr
+    ), mock.patch.object(sys, "stdin", io.StringIO(stdin)):
+      cli_main.configure_logging("debug")
+      res = fix.run_with_result(cfg, adapter, EventEmitter(stream=stdout))
+    cli_main.configure_logging("info")
+    return res, stdout.getvalue(), stderr.getvalue()
 
   def execute(
       self, cfg: fix.FixConfig, adapter: CmAdapter, stdin: str = ""
@@ -602,6 +618,268 @@ class TestFailures(FixTestBase):
     adapter = FakeCm(fix_status="OPEN", on_fix=None)
     self.assert_failed(adapter)
     self.assertEqual([a[0] for a in adapter.call_args()].count("fix"), 1)
+
+
+class TestFixRunWithResult(FixTestBase):
+  """`fix.run_with_result` clean no-fix vs. classified cm/runner/timeout errors."""
+
+  def _assert_classified(
+      self, res: DispatchResult, stdout: str, code: int, prefix: str, *forbidden
+  ):
+    self.assertEqual(res.exit_code, code)
+    self.assertEqual(stdout, "")
+    self.assertIsNotNone(res.error)
+    self.assertTrue(res.error.startswith(prefix), res.error)
+    self.assertNotIn("\n", res.error)
+    self.assertNotIn("\r", res.error)
+    for token in forbidden:
+      self.assertNotIn(token, res.error)
+
+  def test_success_returns_ok_with_none_error(self):
+    res, stdout, stderr = self.execute_with_result(self.cfg(), FakeCm())
+    self.assertEqual(res, DispatchResult(exit_codes.OK, None), stderr)
+    self.assertIn("diff --git a/app.py b/app.py", stdout)
+
+  def test_clean_no_fix_returns_failed_with_none_error(self):
+    for status in ("OPEN", ""):
+      with self.subTest(status=status):
+        adapter = FakeCm(fix_status=status, on_fix=None)
+        res, stdout, _ = self.execute_with_result(self.cfg(), adapter)
+        self.assertEqual(res, DispatchResult(exit_codes.FAILED, None))
+        self.assertEqual(stdout, "")
+
+  def test_contradictory_fixed_with_empty_diff_returns_cm_error(self):
+    adapter = FakeCm(
+        fix_status="FIXED",
+        on_fix=lambda repo: Path(repo, ".cm_project").write_text("{}"),
+    )
+    res, stdout, _ = self.execute_with_result(self.cfg(), adapter)
+    self._assert_classified(res, stdout, exit_codes.FAILED, "cm:")
+
+  def test_usage_and_finding_validation_return_runner_errors(self):
+    out_file = Path(self.tmp, "out_file")
+    out_file.write_text("x", encoding="utf-8")
+    cases = [
+        ("missing_repo", self.cfg(repo=Path(self.tmp, "nope")), ""),
+        ("missing_finding", self.cfg(finding=Path(self.tmp, "nope.sarif")), ""),
+        ("out_is_file", self.cfg(out=out_file), ""),
+        ("bad_json_stdin", self.cfg(finding=None), "{bad"),
+        ("bad_sarif_stdin", self.cfg(finding=None), '{"runs": "nope"}'),
+        ("zero_results_stdin", self.cfg(finding=None), _sarif(0)),
+        ("two_results_stdin", self.cfg(finding=None), _sarif(2)),
+    ]
+    for label, cfg, stdin in cases:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_with_result(cfg, FakeCm(), stdin=stdin)
+        self._assert_classified(res, stdout, exit_codes.USAGE, "runner:")
+
+  def test_preflight_temp_git_diff_and_out_write_return_runner_errors(self):
+    plain = Path(self.tmp, "plain")
+    plain.mkdir()
+    res, stdout, _ = self.execute_with_result(self.cfg(repo=plain), FakeCm())
+    self._assert_classified(res, stdout, exit_codes.FAILED, "runner:")
+
+    # Uncommitted work
+    Path(self.repo, "dirty.txt").write_text("x", encoding="utf-8")
+    res_dirty, stdout_dirty, _ = self.execute_with_result(self.cfg(), FakeCm())
+    self._assert_classified(
+        res_dirty, stdout_dirty, exit_codes.FAILED, "runner:"
+    )
+    Path(self.repo, "dirty.txt").unlink()
+
+    # list_uncommitted_paths returned None
+    with mock.patch.object(git, "list_uncommitted_paths", return_value=None):
+      res_unc, stdout_unc, _ = self.execute_with_result(self.cfg(), FakeCm())
+    self._assert_classified(res_unc, stdout_unc, exit_codes.FAILED, "runner:")
+
+    # TMPDIR inside repo
+    with mock.patch.object(tempfile, "tempdir", self.repo):
+      res_tmp, stdout_tmp, _ = self.execute_with_result(
+          self.cfg(finding=None), FakeCm(), stdin=_sarif()
+      )
+    self._assert_classified(res_tmp, stdout_tmp, exit_codes.FAILED, "runner:")
+
+    # mkstemp OSError
+    with mock.patch.object(
+        tempfile, "mkstemp", side_effect=OSError("no space left")
+    ):
+      res_mk, stdout_mk, _ = self.execute_with_result(
+          self.cfg(finding=None), FakeCm(), stdin=_sarif()
+      )
+    self._assert_classified(
+        res_mk, stdout_mk, exit_codes.FAILED, "runner:", "no space left"
+    )
+
+    # git.diff_working_tree returns None
+    with mock.patch.object(git, "diff_working_tree", return_value=None):
+      res_diff, stdout_diff, _ = self.execute_with_result(self.cfg(), FakeCm())
+    self._assert_classified(res_diff, stdout_diff, exit_codes.FAILED, "runner:")
+    _git(self.repo, "checkout", "--", "app.py")
+
+    # --out write OSError
+    blocker = Path(self.tmp, "blocker")
+    blocker.write_text("file", encoding="utf-8")
+    res_out, stdout_out, _ = self.execute_with_result(
+        self.cfg(out=blocker / "sub"), FakeCm()
+    )
+    self._assert_classified(res_out, stdout_out, exit_codes.FAILED, "runner:")
+
+  def test_cm_and_timeout_failures_never_leak_raw_cm_output(self):
+    cases = [
+        (
+            "report_timeout",
+            FakeCm(
+                overrides={
+                    ("report", "--format"): CmResult(
+                        ("/fake/bin/cm", "report", "--format", "json"),
+                        None,
+                        "RAW_CM_STDOUT",
+                        "RAW_CM_STDERR",
+                        TokenUsage(),
+                        error="timed out after 60.0 s",
+                        timed_out=True,
+                    )
+                }
+            ),
+            "timeout:",
+        ),
+        (
+            "import_timeout",
+            FakeCm(
+                overrides={
+                    ("report", "import"): CmResult(
+                        ("/fake/bin/cm", "report", "import"),
+                        None,
+                        "RAW_CM_STDOUT",
+                        "RAW_CM_STDERR",
+                        TokenUsage(),
+                        error="timed out after 60.0 s",
+                        timed_out=True,
+                    )
+                }
+            ),
+            "timeout:",
+        ),
+        (
+            "fix_timeout",
+            FakeCm(
+                overrides={
+                    ("fix", "-y"): CmResult(
+                        ("/fake/bin/cm", "fix"),
+                        None,
+                        "RAW_CM_STDOUT",
+                        "RAW_CM_STDERR",
+                        TokenUsage(),
+                        error="timed out after 3000.0 s",
+                        timed_out=True,
+                    )
+                }
+            ),
+            "timeout:",
+        ),
+        (
+            "import_nonzero",
+            FakeCm(
+                overrides={
+                    ("report", "import"): CmResult(
+                        ("/fake/bin/cm", "report", "import"),
+                        1,
+                        "RAW_CM_STDOUT",
+                        "RAW_CM_STDERR\n::error::inject",
+                        TokenUsage(),
+                    )
+                }
+            ),
+            "cm:",
+        ),
+        (
+            "import_zero_new",
+            FakeCm(import_adds=0),
+            "cm:",
+        ),
+        (
+            "fix_nonzero",
+            FakeCm(
+                overrides={
+                    ("fix", "-y"): CmResult(
+                        ("/fake/bin/cm", "fix"),
+                        1,
+                        "RAW_CM_STDOUT",
+                        "RAW_CM_STDERR\nline2",
+                        TokenUsage(),
+                    )
+                }
+            ),
+            "cm:",
+        ),
+        (
+            "fix_spawn_error",
+            FakeCm(
+                overrides={
+                    ("fix", "-y"): CmResult(
+                        ("/fake/bin/cm", "fix"),
+                        None,
+                        "RAW_CM_STDOUT",
+                        "RAW_CM_STDERR",
+                        TokenUsage(),
+                        error="could not run: Permission denied",
+                    )
+                }
+            ),
+            "cm:",
+        ),
+    ]
+    for label, adapter, prefix in cases:
+      with self.subTest(case=label):
+        res, stdout, _ = self.execute_with_result(self.cfg(), adapter)
+        self._assert_classified(
+            res,
+            stdout,
+            exit_codes.FAILED,
+            prefix,
+            "RAW_CM_STDOUT",
+            "RAW_CM_STDERR",
+            "Permission denied",
+        )
+
+  def test_finding_missing_in_db_after_fix_is_cm_failure_not_clean_no_fix(self):
+    class _DisappearingFindingCm(FakeCm):
+
+      def run(self, args, cwd=None, env=None, timeout_sec=None):
+        res = super().run(args, cwd=cwd, env=env, timeout_sec=timeout_sec)
+        if list(args)[:1] == ["fix"]:
+          self.findings.clear()
+        return res
+
+    res, stdout, _ = self.execute_with_result(
+        self.cfg(), _DisappearingFindingCm()
+    )
+    self._assert_classified(res, stdout, exit_codes.FAILED, "cm:")
+
+  def test_post_fix_report_timeout_is_timeout_failure_not_clean_no_fix(self):
+    class _PostFixReportTimeoutCm(FakeCm):
+
+      def run(self, args, cwd=None, env=None, timeout_sec=None):
+        if list(args) == ["report", "--format", "json"] and any(
+            c["args"][:1] == ["fix"] for c in self.calls
+        ):
+          return CmResult(
+              ("/fake/bin/cm", *args),
+              None,
+              "RAW_POST_OUT",
+              "RAW_POST_ERR",
+              TokenUsage(),
+              error="timed out after 60.0 s",
+              timed_out=True,
+          )
+        return super().run(args, cwd=cwd, env=env, timeout_sec=timeout_sec)
+
+    res, stdout, _ = self.execute_with_result(
+        self.cfg(), _PostFixReportTimeoutCm()
+    )
+    self._assert_classified(
+        res, stdout, exit_codes.FAILED, "timeout:", "RAW_POST_OUT", "RAW_POST_ERR"
+    )
 
 
 class TestWritePatch(unittest.TestCase):
